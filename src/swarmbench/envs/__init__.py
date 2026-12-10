@@ -9,6 +9,7 @@ from swarmbench.envs.base import (
     ForwardResult,
     SubproblemBranchSpec,
 )
+from swarmbench.envs.netflow.env import NetFlowEnv
 
 __all__ = [
     "AdjointDisabledError",
@@ -17,5 +18,6 @@ __all__ = [
     "EngineeringEnv",
     "EnvScoreBreakdown",
     "ForwardResult",
+    "NetFlowEnv",
     "SubproblemBranchSpec",
 ]
