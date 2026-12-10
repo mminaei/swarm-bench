@@ -7,7 +7,7 @@ Single source of progress truth across planning, review, and implementation runs
 | id | title | phase | status | brief_file | acceptance_result |
 |---|---|---|---|---|---|
 | Task 01 | Repository scaffold, `pyproject.toml`, CLI, `pricing.toml`, `README.md` | Phase 0 | DONE | `docs/briefs/task-01.md` | PASS (8/8 tests, ruff+mypy clean) |
-| Task 02 | `BudgetLedger` & `RunProvenance` writer | Phase 0 | PLANNED | `docs/briefs/task-02.md` | PENDING |
+| Task 02 | `BudgetLedger` & `RunProvenance` writer | Phase 0 | DONE | `docs/briefs/task-02.md` | PASS (10/10 new, 18/18 total, ruff+mypy clean) |
 | Task 03 | Shared gate harness & honesty firewall | Phase 0 | PLANNED | `docs/briefs/task-03.md` | PENDING |
 | Task 04 | MVCC `TypedStateStore`, `StatePatch`, conflict detection, `revert()`, `bisect()` | Phase 1 | PLANNED | `docs/briefs/task-04.md` | PENDING |
 | Task 05 | Deterministic `MergeGate` engine | Phase 1 | PLANNED | `docs/briefs/task-05.md` | PENDING |
