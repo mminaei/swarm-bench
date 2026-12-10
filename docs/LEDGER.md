@@ -11,7 +11,7 @@ Single source of progress truth across planning, review, and implementation runs
 | Task 03 | Shared gate harness & honesty firewall | Phase 0 | DONE | `docs/briefs/task-03.md` | PASS (9/9 new, 27/27 total, ruff+mypy clean) |
 | Task 04 | MVCC `TypedStateStore`, `StatePatch`, conflict detection, `revert()`, `bisect()` | Phase 1 | DONE | `docs/briefs/task-04.md` | PASS (10/10 new, 37/37 total, ruff+mypy clean) |
 | Task 05 | Deterministic `MergeGate` engine | Phase 1 | DONE | `docs/briefs/task-05.md` | PASS (9/9 new, 46/46 total, ruff+mypy clean) |
-| Task 06 | `EngineeringEnv` contract & Tiered Sensitivity Engine (T1/T2) | Phase 2 | PLANNED | `docs/briefs/task-06.md` | PENDING |
+| Task 06 | `EngineeringEnv` contract & Tiered Sensitivity Engine (T1/T2) | Phase 2 | DONE | `docs/briefs/task-06.md` | PASS (7/7 new, 53/53 total, ruff+mypy clean) |
 | Task 07 | Sensitivity-Guided `CreditScheduler` | Phase 2 | PLANNED | `docs/briefs/task-07.md` | PENDING |
 | Task 08 | Track 2 `netflow` coupled nonlinear network + exact adjoint + coarse proxy | Phase 3 | PLANNED | `docs/briefs/task-08.md` | PENDING |
 | Task 09 | Track 1 `ressim` fast multi-well adapter + 4-scenario Adversarial Chaos Suite | Phase 3 | PLANNED | `docs/briefs/task-09.md` | PENDING |
