@@ -15,7 +15,7 @@ Single source of progress truth across planning, review, and implementation runs
 | Task 07 | Sensitivity-Guided `CreditScheduler` | Phase 2 | DONE | `docs/briefs/task-07.md` | PASS (7/7 new, 60/60 total, ruff+mypy clean) |
 | Task 08 | Track 2 `netflow` coupled nonlinear network + exact adjoint + coarse proxy | Phase 3 | DONE | `docs/briefs/task-08.md` | PASS (11/11 new, 71/71 total, ruff+mypy clean) |
 | Task 09 | Track 1 `ressim` fast multi-well adapter + 4-scenario Adversarial Chaos Suite | Phase 3 | DONE | `docs/briefs/task-09.md` | PASS (7/7 new, 78/78 total, ruff+mypy clean) |
-| Task 10 | Provider-agnostic LLM client + deterministic mock/replay harness | Phase 4 | PLANNED | `docs/briefs/task-10.md` | PENDING |
+| Task 10 | Provider-agnostic LLM client + deterministic mock/replay harness | Phase 4 | DONE | `docs/briefs/task-10.md` | PASS (9/9 new, 87/87 total, ruff+mypy clean) |
 | Task 11 | Baseline arms: Arm A (`SAS`) & Arm B (`MAS-Prose`) | Phase 4 | PLANNED | `docs/briefs/task-11.md` | PENDING |
 | Task 12 | Proposed arms: Arm C (`MAS-TypedGate`) & Arm D (`MAS-Guided` T1/T2) | Phase 4 | PLANNED | `docs/briefs/task-12.md` | PENDING |
 | Task 13 | Gates S1–S5 benchmark runners & paired bootstrap CIs | Phase 5 | PLANNED | `docs/briefs/task-13.md` | PENDING |

@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from swarmbench.ledger.models import TokenUsage
+from swarmbench.llm.client import LLMClient, request_canonical_hash
+from swarmbench.llm.models import LLMRequest, LLMResponse, ToolCall
+
+
+class ReplayMismatchError(RuntimeError):
+    """Raised when a replay request diverges from recorded traces.jsonl."""
+
+
+class ReplayLLMClient(LLMClient):
+    """Deterministic zero-spend client serving previously recorded traces.jsonl entries."""
+
+    def __init__(self, *, traces_path: Path, trace_path: Path | None = None) -> None:
+        super().__init__(trace_path=trace_path)
+        self._traces_path = traces_path
+        lines = traces_path.read_text(encoding="utf-8").splitlines()
+        self._records: list[dict[str, Any]] = [
+            json.loads(line) for line in lines if line.strip()
+        ]
+        self._cursor = 0
+        self._replay_lock = threading.Lock()
+
+    def _peek_record_and_verify(self, request: LLMRequest) -> dict[str, Any]:
+        with self._replay_lock:
+            if self._cursor >= len(self._records):
+                raise ReplayMismatchError(
+                    f"Replay exhausted at cursor={self._cursor} (total={len(self._records)})"
+                )
+            rec = self._records[self._cursor]
+        req_hash = request_canonical_hash(request)
+        expected_raw = rec.get("raw_request_hash")
+        expected_eff = rec.get("request_hash")
+        if req_hash not in {expected_raw, expected_eff}:
+            raise ReplayMismatchError(
+                f"Replay request_hash mismatch at seq={self._cursor}: "
+                f"got {req_hash}, expected {expected_eff}"
+            )
+        return rec
+
+    def estimate_guaranteed_cached_tokens(
+        self, request: LLMRequest, prefix_tokens: tuple[str, ...]
+    ) -> tuple[int, int]:
+        _ = prefix_tokens
+        rec = self._peek_record_and_verify(request)
+        usage = rec["usage"]
+        return (int(usage["input_tokens_uncached"]), int(usage["input_tokens_cached"]))
+
+    def _dispatch(self, request: LLMRequest, prompt_tokens: int) -> LLMResponse:
+        _ = prompt_tokens
+        with self._replay_lock:
+            if self._cursor >= len(self._records):
+                raise ReplayMismatchError(
+                    f"Replay exhausted at cursor={self._cursor} (total={len(self._records)})"
+                )
+            rec = self._records[self._cursor]
+            req_hash = request_canonical_hash(request)
+            if req_hash not in {rec.get("raw_request_hash"), rec.get("request_hash")}:
+                raise ReplayMismatchError(
+                    f"Replay request_hash mismatch at seq={self._cursor}: "
+                    f"got {req_hash}, expected {rec.get('request_hash')}"
+                )
+            self._cursor += 1
+            self._dispatch_count += 1
+
+        usage_raw = rec["usage"]
+        usage = TokenUsage(
+            input_tokens_uncached=int(usage_raw["input_tokens_uncached"]),
+            input_tokens_cached=int(usage_raw["input_tokens_cached"]),
+            output_tokens=int(usage_raw["output_tokens"]),
+            thinking_tokens=int(usage_raw["thinking_tokens"]),
+        )
+        tool_calls = tuple(
+            ToolCall(
+                call_id=str(tc["call_id"]),
+                name=str(tc["name"]),
+                arguments=dict(tc["arguments"]),
+            )
+            for tc in rec.get("tool_calls", ())
+        )
+        return LLMResponse(
+            call_id=str(rec["call_id"]),
+            model_id=str(rec["model_id"]),
+            content=str(rec["content"]),
+            tool_calls=tool_calls,
+            thinking_text=str(rec.get("thinking_text", "")),
+            usage=usage,
+            usd_cost=float(rec["usd_cost"]),
+            latency_s=float(rec.get("latency_s", 0.0)),
+            simulated_latency_s=float(rec.get("simulated_latency_s", 0.0)),
+            raw_provider_payload=dict(rec.get("raw_provider_payload", {})),
+        )
