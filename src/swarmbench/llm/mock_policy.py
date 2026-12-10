@@ -102,9 +102,12 @@ def _detect_domain_anomalies(
         qkey = f"discrete.{key}"
         if allowed_keys is not None and qkey not in allowed_keys:
             continue
-        if key.startswith("unit_scale_") and isinstance(val, (int, float)):
-            if abs(float(val) - 1.0) > 1e-6:
-                repairs[qkey] = 1.0
+        if key.startswith("unit_scale_"):
+            try:
+                if abs(float(val) - 1.0) > 1e-6:
+                    repairs[qkey] = "1.0"
+            except (TypeError, ValueError):
+                pass
         elif (
             (key.startswith("check_valve_") or key.startswith("heater_polarity_"))
             and isinstance(val, int)
