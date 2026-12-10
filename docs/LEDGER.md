@@ -8,7 +8,7 @@ Single source of progress truth across planning, review, and implementation runs
 |---|---|---|---|---|---|
 | Task 01 | Repository scaffold, `pyproject.toml`, CLI, `pricing.toml`, `README.md` | Phase 0 | DONE | `docs/briefs/task-01.md` | PASS (8/8 tests, ruff+mypy clean) |
 | Task 02 | `BudgetLedger` & `RunProvenance` writer | Phase 0 | DONE | `docs/briefs/task-02.md` | PASS (10/10 new, 18/18 total, ruff+mypy clean) |
-| Task 03 | Shared gate harness & honesty firewall | Phase 0 | PLANNED | `docs/briefs/task-03.md` | PENDING |
+| Task 03 | Shared gate harness & honesty firewall | Phase 0 | DONE | `docs/briefs/task-03.md` | PASS (9/9 new, 27/27 total, ruff+mypy clean) |
 | Task 04 | MVCC `TypedStateStore`, `StatePatch`, conflict detection, `revert()`, `bisect()` | Phase 1 | PLANNED | `docs/briefs/task-04.md` | PENDING |
 | Task 05 | Deterministic `MergeGate` engine | Phase 1 | PLANNED | `docs/briefs/task-05.md` | PENDING |
 | Task 06 | `EngineeringEnv` contract & Tiered Sensitivity Engine (T1/T2) | Phase 2 | PLANNED | `docs/briefs/task-06.md` | PENDING |
