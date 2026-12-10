@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 MAX_REJECTION_BYTES: int = 512  # Enforces compact machine-readable codes, never prose essays
@@ -75,7 +75,7 @@ class GateDecision(BaseModel):
     agent_id: str
     candidate_state_hash: str
     replay_hash: str | None = None
-    verified_metrics: dict[str, float] = {}
+    verified_metrics: dict[str, float] = Field(default_factory=dict)
     rejections: tuple[GateRejection, ...] = ()
     solver_units_billed: float = 0.0
     timestamp_utc: str
@@ -166,6 +166,7 @@ class MergeGate:
         conservation_tol: float = CONSERVATION_RESIDUAL_TOL,
         claim_rel_tol: float = DEFAULT_CLAIM_REL_TOL,
         claim_abs_tol: float = DEFAULT_CLAIM_ABS_TOL,
+        require_claim_metrics: bool = False,
     ) -> None: ...
 
     def check_static(
@@ -203,14 +204,25 @@ class MergeGate:
           - Wrap call to catch BudgetExhaustedError -> fail-closed reject with
             RejectionCode.BUDGET_EXHAUSTED (NEVER approve when unable to verify!).
           - Check dynamic invariants:
-            * all_finite == True else INVARIANT_NON_FINITE
-            * active_node_count == expected_node_count else INVARIANT_PHYSICAL_BOUNDS
-            * saturation_sum_error <= SATURATION_SUM_TOL else INVARIANT_PHYSICAL_BOUNDS
-            * mass_residual < conservation_tol else INVARIANT_MASS_BALANCE
-            * energy_residual is None or energy_residual < conservation_tol
-              else INVARIANT_ENERGY_BALANCE
-            * dynamic_bounds_ok == True else INVARIANT_PHYSICAL_BOUNDS
+            * Always strictly require: all_finite == True (else INVARIANT_NON_FINITE),
+              active_node_count == expected_node_count (else INVARIANT_PHYSICAL_BOUNDS),
+              saturation_sum_error <= SATURATION_SUM_TOL (else INVARIANT_PHYSICAL_BOUNDS).
+            * Clean-head strictness (default when head_state already satisfies dynamic
+              conservation & bounds): require mass_residual < conservation_tol (else
+              INVARIANT_MASS_BALANCE), energy_residual is None or energy_residual < conservation_tol
+              (else INVARIANT_ENERGY_BALANCE), and dynamic_bounds_ok == True (else
+              INVARIANT_PHYSICAL_BOUNDS) — zero regressions ever permitted!
+            * Initial multi-fault recovery rule (ONLY when head_state itself still violates
+              dynamic conservation or dynamic_bounds_ok from multi-branch initial faults):
+              evaluate head_state (cached by head_state.state_hash() or billed once) and accept
+              candidate ONLY IF it introduces zero new dynamic_bound_violations, worsens neither
+              mass_residual nor energy_residual (cand_res <= head_res + 1e-12, never pushing a
+              passing < conservation_tol residual >= conservation_tol), AND strictly clears >= 1
+              active dynamic_bound_violation or reduces an above-tolerance residual by >= 50%
+              (or < conservation_tol). Non-repair edits on a broken head remain rejected!
         Step 4 — Anti-self-deception check (CLAIM_MISMATCH):
+          - If self.require_claim_metrics and not patch.claim_metrics:
+            reject immediately with CLAIM_MISMATCH (prevents bypassing anti-lie checks with {}).
           - Fast-forward (not is_auto_merge): compare every key in patch.claim_metrics
             against replay_output.metrics; if key missing OR
             |claimed - actual| > max(claim_rel_tol * abs(actual), claim_abs_tol)
@@ -253,7 +265,7 @@ Create a small deterministic `SyntheticPhysicsEvaluator` fixture in the test fil
 4. **Negative test — `test_rejects_silent_param_drop_at_zero_solver_cost`**: Patch deletes a key listed in `base_state.required_keys`; asserts `GATE_REJECTED` with `RejectionCode.SILENT_PARAM_DROP`, `field` naming the dropped key, `main` unchanged, AND `spent_solver_units == 0.0`!
 5. **Negative test — `test_rejects_physical_bounds_and_saturation_sum_violations`**: Tests negative conductance/permeability (`INVARIANT_PHYSICAL_BOUNDS` at `0.0` SU) and dynamic saturation sum error `1e-3 > 1e-6` (`INVARIANT_PHYSICAL_BOUNDS`).
 6. **Negative test — `test_rejects_mass_and_energy_conservation_violations`**: Injects `mass_residual = 1.5e-4` (above `1e-4`) and separately `energy_residual = 2e-4`; asserts `INVARIANT_MASS_BALANCE` and `INVARIANT_ENERGY_BALANCE` reject with exact offending magnitude and `main` unchanged!
-7. **Negative test — `test_rejects_lying_agent_claim_mismatch`**: Agent submits a physically valid patch whose `claim_metrics` inflates `operating_objective` by `+5%` over independent replay; asserts `GATE_REJECTED` with `RejectionCode.CLAIM_MISMATCH` and exact `magnitude`!
+7. **Negative test — `test_rejects_lying_agent_claim_mismatch`**: Agent submits a physically valid patch whose `claim_metrics` inflates `operating_objective` by `+5%` over independent replay (plus tests empty `claim_metrics={}` when `require_claim_metrics=True` and unknown metric keys); asserts `GATE_REJECTED` with `RejectionCode.CLAIM_MISMATCH` and exact `magnitude`!
 8. **Negative test — `test_rejects_stale_cache_claimed_state_hash`**: Agent submits a patch with `claimed_state_hash` copied from an earlier commit (simulating stale cache bleed); asserts `GATE_REJECTED` with `CLAIM_MISMATCH` / `STALE_BASE_COMMIT`!
 9. **Negative test — `test_fail_closed_when_budget_exhausted_during_replay`**: Exhausts `BudgetLedger.max_solver_units` before calling `MergeGate.verify`; asserts `GATE_REJECTED` with `RejectionCode.BUDGET_EXHAUSTED` and `main` unchanged (proves gate NEVER approves without verification)!
 

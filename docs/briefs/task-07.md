@@ -56,7 +56,7 @@ class SchedulerConfig:
     plateau_patience: int = 2
     max_consecutive_rejections: int = 3       # >= 3 consecutive MergeGate failures -> TERMINATED_VIOLATIONS
     round_budget_fraction: float = 0.35       # Max fraction of remaining budget committed per round
-    min_branch_solver_grant: float = 1.0      # Minimum viable solver grant (1 forward solve)
+    min_branch_solver_grant: float = 2.0      # >= 1 exploration solve + 1.0 SU MergeGate commit verification
     min_branch_usd_grant: float = 0.005
 
 
@@ -152,7 +152,9 @@ class CreditScheduler:
              priority_b = numerator / avg_cost
         4. Convert priorities via sharpened weights w_b = (priority_b ** beta) / sum_k(priority_k ** beta).
         5. Quantize solver grants in multiples of 0.25 SU (matching coarse unit granularity)
-           and drop branches whose grant falls below min_branch_solver_grant / min_branch_usd_grant,
+           and drop branches whose grant falls below effective_min_su = min(min_branch_solver_grant,
+           1.25 if avail_su >= 1.25 else 1.0) or min_branch_usd_grant (ensuring every granted branch
+           can afford exploration PLUS 1.0 SU MergeGate commit verification within its ScopedBudgetLedger!),
            redistributing to the highest-priority ACTIVE branch so sum(grants) NEVER exceeds
            (avail_usd, avail_su) — zero overdraft!
         """

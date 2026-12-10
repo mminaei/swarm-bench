@@ -122,9 +122,11 @@ def generate_summary_report(
     1. summary.json: machine-readable aggregate table of all 5 gates, verdicts,
        execution_mode, real_api_spend_usd, git_commit, pricing_sha256, and chart paths.
     2. SUMMARY.md: executive summary featuring:
-       - Prominent MOCK_MECHANICS vs LIVE_LLM_MEASURED banner matching the JSONs.
-       - Verbatim verdict table for Gates S1–S5 (preserving FAIL (SAS_WINS) verbatim
-         if any gate failed!).
+       - Prominent H1 prefix (`# [MOCK_MECHANICS] swarm-bench Summary` vs `# [LIVE_LLM_MEASURED] ...`)
+         and MOCK_MECHANICS vs LIVE_LLM_MEASURED banner matching the JSONs.
+       - Verbatim verdict table for Gates S1–S5 including an explicit `execution_mode` column on
+         every row (preserving `FAIL (SAS_WINS)` and `PASS WITH DIFFICULTY` verbatim if any
+         CALIBRATE gate reported them!).
        - Embedded relative Markdown links to charts/*.png and gate-s*.md.
        - Provenance table (git SHA, pricing SHA-256, seeds, real_api_spend_usd).
     Returns (summary_json_path, summary_md_path).
@@ -166,7 +168,7 @@ Write and pass ALL of the following tests:
 
 ## 6. Definition of Done & Commit Message Format
 
-- Execute the end-to-end `$0` mock validation run cleanly:
+- Execute the end-to-end `$0` mock validation run cleanly (note: all `FIXED` mechanics invariants across S1–S5 MUST pass; any honest `FAIL (SAS_WINS)` or `PASS WITH DIFFICULTY` `CALIBRATE` verdict in `MOCK_MECHANICS` MUST be recorded verbatim without tuning `MockAgentCapability` to disguise it):
   ```bash
   swarmbench gate --gate all --mode mock --out benchmarks/reports
   swarmbench report --reports-dir benchmarks/reports --out benchmarks/reports

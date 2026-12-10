@@ -20,6 +20,7 @@ Create ONLY the following files:
 - `src/swarmbench/state/models.py`
 - `src/swarmbench/state/diff.py`
 - `src/swarmbench/state/store.py`
+- `src/swarmbench/state/mutable.py`
 - `tests/unit/test_state_store.py`
 
 ---
@@ -109,6 +110,12 @@ class StatePatch(BaseModel):
     claim_metrics: dict[str, float] = Field(default_factory=dict)
     claimed_state_hash: str | None = None
 
+    @field_validator("ops")
+    @classmethod
+    def _reject_duplicate_op_keys(cls, v: tuple[PatchOp, ...]) -> tuple[PatchOp, ...]:
+        # Reject intra-patch duplicate or contradictory ops targeting the same qualified_key()
+        ...
+
     @field_validator("claim_metrics")
     @classmethod
     def _validate_finite_claims(cls, v: dict[str, float]) -> dict[str, float]: ...
@@ -135,6 +142,7 @@ class CommitRecord(BaseModel):
     agent_id: str
     state_hash: str
     patch_id: str | None
+    touched_keys: tuple[str, ...] = ()
     is_auto_merge: bool = False
     is_revert: bool = False
     reverted_to_commit: str | None = None
@@ -250,22 +258,29 @@ class TypedStateStore:
     ) -> CommitOutcome:
         """Optimistic-concurrency commit under threading.RLock:
         1. Verify patch.base_commit exists in DAG and is an ancestor of current head
-           (if unknown, non-ancestor of head, or distance > max_base_staleness -> STALE_BASE).
+           (if unknown, non-ancestor of head, distance > max_base_staleness, OR an
+           intervening is_revert=True commit along base_commit -> ... -> head rolled back
+           to an ancestor of patch.base_commit -> return STALE_BASE with ConflictDetail(
+           code='STALE_BASE_COMMIT', ...)).
         2. Fast-forward case (patch.base_commit == head.commit_id):
-           - candidate = apply_patch_pure(head_state, patch).
+           - Apply candidate = apply_patch_pure(head_state, patch); if expected_old_value
+             fails CAS check -> return CONFLICT with ConflictDetail(code='CAS_MISMATCH', ...).
            - is_auto_merge = False.
         3. Concurrent advancement case (patch.base_commit != head.commit_id):
-           - Compute main_keys = touched_keys_between(base_state, head_state)
+           - Compute main_keys as the union of CommitRecord.touched_keys across all commits
+             along the path (patch.base_commit -> ... -> head] unioned with
+             touched_keys_between(base_state, head_state) (preventing ABA conflict blindness!),
              and p_keys = patch_touched_keys(patch).
            - If main_keys & p_keys is non-empty -> return CONFLICT with ConflictDetail(
              code='CONFLICT_KEY_OVERLAP', conflicting_keys=sorted(overlap), ...).
            - If not allow_disjoint_auto_merge -> return STALE_BASE.
-           - Re-apply patch onto head_state (pure); is_auto_merge = True.
+           - Re-apply patch onto head_state (pure, returning CONFLICT with code='CAS_MISMATCH'
+             if expected_old_value fails); is_auto_merge = True.
         4. If gate_fn is provided: call gate_fn(candidate, patch, base_state, head_state, is_auto_merge).
            - If not result.accepted -> do NOT advance head; return GATE_REJECTED.
-        5. Create immutable CommitRecord (parent_ids=(head.commit_id,) or
-           (head.commit_id, patch.base_commit) on auto-merge), store state, advance head,
-           append canonical line to commits.jsonl, return COMMITTED.
+        5. Create immutable CommitRecord (recording touched_keys=tuple(sorted(patch_touched_keys(patch))),
+           parent_ids=(head.commit_id,) or (head.commit_id, patch.base_commit) on auto-merge),
+           store state, advance head, append canonical line to commits.jsonl, return COMMITTED.
         """
         ...
 
@@ -292,6 +307,27 @@ class TypedStateStore:
         ...
 ```
 
+### 3.4 `src/swarmbench/state/mutable.py`
+Shared unguarded baseline container reused identically by `ChaosSuite` (Task 09) and `MASProseArm` (Task 11) so Gate S2 exercises the exact mutable-workspace primitive used by `MAS-Prose`:
+```python
+from __future__ import annotations
+
+from swarmbench.state.models import ModelState, PatchOp
+
+
+class MutableWorkspace:
+    """Lock-free / last-write-wins mutable shared state baseline (no MVCC, no MergeGate)."""
+
+    def __init__(self, initial_state: ModelState) -> None: ...
+    def read(self) -> ModelState: ...
+    def write_ops_unguarded(self, ops: tuple[PatchOp, ...], *, agent_id: str) -> ModelState:
+        """Overwrite keys directly onto current state (last-write-wins, recording raw snapshot
+        history for post-run telemetry without locking or base_commit verification).
+        """
+        ...
+    def snapshots(self) -> tuple[ModelState, ...]: ...
+```
+
 ---
 
 ## 4. Explicit Numerical & Accounting Tolerances
@@ -316,8 +352,8 @@ Write and pass ALL of the following tests:
 5. `test_bisect_finds_first_bad_commit_in_log_n`: Builds a 32-commit linear chain where commit #19 flips an invariant; asserts `bisect()` returns exact commit #19 with `evaluations_performed <= 7` and is bit-for-bit identical on repeat calls.
 6. **Negative test — `test_concurrent_overwrite_race_barrier_detects_conflict`**: Launches 2 threads synchronized with `threading.Barrier(2)` both reading `root` and submitting patches modifying `params.g_00` to different values; asserts EXACTLY 1 outcome is `COMMITTED` and EXACTLY 1 outcome is `CONFLICT` with `ConflictDetail.code == "CONFLICT_KEY_OVERLAP"` containing `base_values`, `main_values`, and `proposed_values`!
 7. **Negative test — `test_disjoint_auto_merge_rejected_when_gate_rejects`**: Worker 2 submits a disjoint edit against an older base, `gate_fn` returns `accepted=False`; asserts `outcome.status == "GATE_REJECTED"` and `head()` did NOT change!
-8. **Negative test — `test_stale_unknown_or_non_ancestor_base_commit_rejected`**: Submits patch with nonexistent `base_commit` and with a `base_commit` exceeding `max_base_staleness`; asserts `outcome.status == "STALE_BASE"`.
-9. **Negative test — `test_rejects_prose_extra_fields_and_nan_values`**: Asserts passing `"explanation": "long prose..."` to `StatePatch`, passing multi-line/long prose in `ModelState.metadata`, or passing `float("nan")`/`float("inf")` in `params` or `claim_metrics` ALL raise Pydantic `ValidationError`!
+8. **Negative test — `test_stale_unknown_or_non_ancestor_base_commit_rejected`**: Submits patch with nonexistent `base_commit`, a `base_commit` exceeding `max_base_staleness`, a `base_commit` invalidated by an intervening `revert()` rollback barrier (plus an ABA `A -> B -> A` intermediate key edit), and a failing `expected_old_value` op; asserts `STALE_BASE` (`STALE_BASE_COMMIT`), `CONFLICT` (`CONFLICT_KEY_OVERLAP` on ABA), and `CONFLICT` (`CAS_MISMATCH`) respectively!
+9. **Negative test — `test_rejects_prose_extra_fields_and_nan_values`**: Asserts passing `"explanation": "long prose..."` to `StatePatch`, passing duplicate `qualified_key()` ops in one `StatePatch`, passing multi-line/long prose in `ModelState.metadata`, or passing `float("nan")`/`float("inf")` in `params` or `claim_metrics` ALL raise Pydantic `ValidationError`!
 10. **Negative test — `test_bisect_rejects_invalid_endpoints`**: Asserts `bisect()` raises `ValueError` if `good` fails invariant or `bad` passes invariant or `good` is not an ancestor of `bad`.
 
 ---

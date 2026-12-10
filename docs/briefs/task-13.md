@@ -48,7 +48,7 @@ def run_gate_sX(
     reports_dir: Path,
     work_dir: Path,
     temperature: float = 0.0,
-    track: str = "netflow",       # "netflow", "ressim", or "both" (for S4/S5)
+    track: str = "both",          # Default "both" for S4/S5 ("netflow" for S1-S3) so Track 1 ressim status is always recorded
 ) -> GateReport: ...
 ```
 
@@ -59,7 +59,7 @@ def run_gate_sX(
    - Checks (ALL `FIXED`):
      - `zero_overdraft_usd`: `max(spent_usd / max_usd) <= 1.0` across 100% of runs.
      - `zero_overdraft_solver`: `max(spent_solver_units / max_solver_units) <= 1.0` across 100% of runs.
-     - `exact_cached_pricing_arithmetic`: Independently recomputes every `ledger.jsonl` LLM entry from `pricing.toml` using `Decimal`; asserts `max_abs_err <= 1e-12`.
+     - `exact_cached_pricing_arithmetic`: Asserts `SAS` exercised cached-token pricing (`sum(e.input_tokens_cached for e in sas_entries) > 0` — non-vacuous!) and independently recomputes every `ledger.jsonl` LLM entry from `pricing.toml` using `Decimal`, asserting `max_abs_err <= 1e-12`.
      - `bit_for_bit_reproducibility_and_replay`: Repeat run and trace replay produce identical `final_state_hash`, `oracle_score.composite_score`, and `spent_usd`.
      - `zero_unbilled_calls`: For every run, `llm_dispatch_count == total_llm_calls` AND `sum(env_call_counts.values()) == total_solver_calls`.
 
@@ -73,36 +73,38 @@ def run_gate_sX(
 3. **Gate S3 — Coordination Efficiency & Scheduler Targeting (`gate_s3.py`):**
    - Evaluates `MAS-Prose`, `MAS-TypedGate`, and `MAS-Guided-T1` across seeds `101..105` at `MEDIUM` tier on `netflow`.
    - Checks:
-     - `coordination_token_reduction_pct` (`FIXED`): Mean relative reduction `1 - (mean_share_typed / mean_share_prose) >= 0.60` (`>= 60%`).
+     - `coordination_token_reduction_pct` (`FIXED`): Fails closed if `mean_share_prose <= 0.0` or `mean_share_typed <= 0.0` (preventing zero-division or boolean-flag gaming); requires symmetric mean relative reduction `1 - (mean_share_typed / mean_share_prose) >= 0.60` (`>= 60%`).
      - `scheduler_top_half_solver_share` (`CALIBRATE`): Mean fraction of worker solver units allocated by `MAS-Guided-T1` to the top-sensitivity half of branches `>= 0.70` (`>= 70%`).
 
 4. **Gate S4 — Matched-Budget Head-to-Head (`gate_s4.py`):**
+   - Report `title` MUST explicitly prefix `[MOCK_MECHANICS]` vs `[LIVE_LLM_MEASURED]` (e.g. `"[MOCK_MECHANICS] Gate S4 — Matched-Budget Head-to-Head"`).
    - Evaluates all 4 arms (`SAS`, `MAS-Prose`, `MAS-TypedGate`, `MAS-Guided-T1`) across **5 seeds (`101..105`) × 3 budget tiers (`LOW`, `MEDIUM`, `HIGH`)** = 60 runs on Track 2 (`netflow`), using the exact same `model_id` and `temperature` across all arms.
-   - If `track in {"ressim", "both"}`: runs Track 1 (`ressim`) if `is_ressim_available()`, else records an explicit `GateCheck(name="track1_ressim_status", check_class=REPORT, status=SKIPPED, verdict_tag="RESSIM_NOT_INSTALLED", ...)`.
+   - When `track in {"ressim", "both"}` (the default): runs Track 1 (`ressim`, seeds `201..205`) with the same fail-closed `FIXED` overdraft/invariant checks and paired bootstrap CIs if `is_ressim_available()`, else records an explicit `GateCheck(name="track1_ressim_status", check_class=REPORT, status=SKIPPED, verdict_tag="RESSIM_NOT_INSTALLED", ...)`.
    - Metrics stored in `report.metrics` for every `(track, tier, arm)`:
      - `mean`, `median`, `iqr`, `per_seed_scores`, `invariant_violation_rate`, `mean_usd`, `mean_solver_units`, `mean_cached_input_share`, `mean_wall_time_s`, `mean_simulated_wall_time_s`.
-     - Paired bootstrap 95% CIs (`n_resamples=10_000`) for `(MAS-Guided-T1 - SAS)` and `(MAS-Guided-T1 - MAS-Prose)` at `LOW`, `MEDIUM`, and `HIGH`!
+     - Paired bootstrap 95% CIs (`n_resamples=10_000`, aligned strictly via `paired_bootstrap_ci_by_seed`) for `(MAS-Guided-T1 - SAS)` and `(MAS-Guided-T1 - MAS-Prose)` at `LOW`, `MEDIUM`, and `HIGH`!
    - Checks:
      - `zero_overdraft_all_runs` (`FIXED`): 100% of runs `<= 1.00 * cap`.
      - `guided_zero_invariant_violations_medium_high` (`FIXED`): `MAS-Guided-T1` has `0` invariant violations at `MEDIUM` and `HIGH`.
-     - `guided_beats_sas_medium` (`CALIBRATE`): `mean(MAS-Guided-T1) > mean(SAS)` at `MEDIUM`; if `mean(SAS) >= mean(MAS-Guided-T1)` -> `CheckStatus.FAIL` with **`verdict_tag="SAS_WINS"`**!
-     - `guided_beats_sas_high` (`CALIBRATE`): `mean(MAS-Guided-T1) > mean(SAS)` at `HIGH`; if `mean(SAS) >= mean(MAS-Guided-T1)` -> `CheckStatus.FAIL` with **`verdict_tag="SAS_WINS"`**!
-     - `guided_beats_mas_prose_medium_high` (`CALIBRATE`): `mean(MAS-Guided-T1) > mean(MAS-Prose)` at both `MEDIUM` and `HIGH`.
+     - `guided_beats_sas_medium` (`CALIBRATE`): Using `paired_bootstrap_ci_by_seed` on `(MAS-Guided-T1 - SAS)` at `MEDIUM`: if `mean_diff <= 0.0` -> `CheckStatus.FAIL` with **`verdict_tag="SAS_WINS"`**; elif `ci_low <= 0.0` -> `CheckStatus.MARGINAL` (yielding `PASS WITH DIFFICULTY` so noisy/outlier edges never claim unqualified `PASS`!); else (`mean_diff > 0.0` and `ci_low > 0.0`) -> `CheckStatus.PASS`!
+     - `guided_beats_sas_high` (`CALIBRATE`): Same CI-gated rule at `HIGH` (`mean_diff <= 0.0` -> `FAIL` with **`verdict_tag="SAS_WINS"`**; `ci_low <= 0.0` -> `MARGINAL`; `mean_diff > 0.0 and ci_low > 0.0` -> `PASS`).
+     - `guided_beats_mas_prose_medium_high` (`CALIBRATE`): `mean_diff <= 0.0` at `MEDIUM` or `HIGH` -> `FAIL`; `mean_diff > 0.0` with either `ci_low <= 0.0` -> `MARGINAL`; both `ci_low > 0.0` -> `PASS`.
      - `low_tier_head_to_head` (`REPORT`, `status=INFO`): Full `LOW` tier comparison logged verbatim (honestly noting if `SAS` wins at `LOW`!).
-   - **HONEST VERDICT GUARANTEE:** Never suppress, soften, or override `FAIL (SAS_WINS)` in either `MOCK_MECHANICS` or `LIVE_LLM_MEASURED` mode!
+   - **HONEST VERDICT GUARANTEE:** Never suppress, soften, or override `FAIL (SAS_WINS)` or `PASS WITH DIFFICULTY` in either `MOCK_MECHANICS` or `LIVE_LLM_MEASURED` mode!
 
 5. **Gate S5 — Tier-2 Black-Box Generalization (`gate_s5.py`):**
-   - Sets `exact_adjoint_enabled=False` globally across ALL arms (`SAS`, `MAS-Prose`, `MAS-Guided-T2`) across seeds `101..105` × `MEDIUM` and `HIGH` tiers (plus `LOW` as `REPORT`).
+   - Report `title` MUST explicitly prefix `[MOCK_MECHANICS]` vs `[LIVE_LLM_MEASURED]`.
+   - Sets `exact_adjoint_enabled=False` globally across ALL arms (`SAS`, `MAS-Prose`, `MAS-Guided-T2`) across seeds `101..105` × `MEDIUM` and `HIGH` tiers (plus `LOW` as `REPORT`, and Track 1 `ressim` or `RESSIM_NOT_INSTALLED` when `track in {"ressim", "both"}`).
    - Checks:
      - `zero_adjoint_calls_enforced` (`FIXED`): Total `env_call_counts["adjoint"] == 0` across 100% of Gate S5 runs!
      - `zero_overdraft_all_runs` (`FIXED`): 100% of runs `<= 1.00 * cap`.
      - `guided_t2_zero_invariant_violations_medium_high` (`FIXED`): `0` invariant violations.
-     - `guided_t2_beats_sas_medium_high` (`CALIBRATE`): Positive margin `mean(MAS-Guided-T2) - mean(SAS) > 0` at `MEDIUM` and `HIGH` (else `FAIL` with **`verdict_tag="SAS_WINS"`**!).
-     - `guided_t2_beats_mas_prose_medium_high` (`CALIBRATE`): Positive margin `mean(MAS-Guided-T2) - mean(MAS-Prose) > 0` at `MEDIUM` and `HIGH`.
+     - `guided_t2_beats_sas_medium_high` (`CALIBRATE`): Same CI-gated rule via `paired_bootstrap_ci_by_seed` (`mean_diff <= 0.0` -> `FAIL` with **`verdict_tag="SAS_WINS"`**; `mean_diff > 0.0` with `ci_low <= 0.0` -> `MARGINAL`; `ci_low > 0.0` at both `MEDIUM` and `HIGH` -> `PASS`).
+     - `guided_t2_beats_mas_prose_medium_high` (`CALIBRATE`): Same CI-gated rule (`mean_diff <= 0.0` -> `FAIL`; `ci_low <= 0.0` -> `MARGINAL`; both `ci_low > 0.0` -> `PASS`).
 
 ### 3.3 `benchmarks/gates/runner.py` & `src/swarmbench/cli.py`
-- `run_gates(gates: Sequence[str], *, execution_mode, model_id, reports_dir, work_dir, track="netflow") -> dict[str, GateReport]`
-- Wire `swarmbench run` and `swarmbench gate` in `src/swarmbench/cli.py` cleanly.
+- `run_gates(gates: Sequence[str], *, execution_mode, model_id, reports_dir, work_dir, track="both") -> dict[str, GateReport]`
+- Wire `swarmbench run` and `swarmbench gate` in `src/swarmbench/cli.py` cleanly: in `--mode mock`, `swarmbench gate` returns exit code `0` whenever all `FIXED` mechanics invariants pass and reports write cleanly (even if a `CALIBRATE` comparison honestly emits `FAIL (SAS_WINS)` or `PASS WITH DIFFICULTY`, unless `--strict-calibrate` is passed; any `FIXED` check failure returns exit code `1`), removing any incentive to rig `MockAgentCapability`!
 
 ---
 
@@ -131,8 +133,8 @@ Write and pass ALL of the following tests:
    - Paired bootstrap 95% CIs (`ci_low`, `ci_high`, `mean_diff`, `median_diff`, `iqr_diff`) are present and finite for every tier.
    - Gate S5 `zero_adjoint_calls_enforced == PASS` (`0` adjoint calls).
    - Both reports carry `execution_mode == ExecutionMode.MOCK_MECHANICS` and pass `verify_json_md_parity`!
-5. **Negative test — `test_gate_s4_emits_fail_sas_wins_honestly_when_sas_beats_guided`**: Calls Gate S4's check-evaluation helper directly with synthetic per-seed scores where `SAS` scores `[82, 85, 80, 84, 83]` and `MAS-Guided-T1` scores `[78, 81, 79, 80, 82]` at `MEDIUM`; asserts `verdict == GateVerdict.FAIL` AND `verdict_detail == "FAIL (SAS_WINS)"` AND rendered Markdown contains `"FAIL (SAS_WINS)"` verbatim!
-6. **Negative test — `test_seed_isolation_no_test_seeds_in_arms_llm_or_scheduler`**: Scans all `.py` files under `src/swarmbench/arms/`, `src/swarmbench/llm/`, and `src/swarmbench/scheduler/` and asserts NO file references benchmark seeds `(101, 102, 103, 104, 105)` or `(201, 202, 203, 204, 205)` or imports `instances.py` directly (preventing seed leakage!).
+5. **Negative test — `test_gate_s4_emits_fail_sas_wins_honestly_when_sas_beats_guided`**: Calls Gate S4's check-evaluation helper directly with synthetic per-seed scores where `SAS` scores `{101: 82, 102: 85, 103: 80, 104: 84, 105: 83}` and `MAS-Guided-T1` scores `{101: 78, 102: 81, 103: 79, 104: 80, 105: 82}` at `MEDIUM` (asserting `verdict == GateVerdict.FAIL` and `verdict_detail == "FAIL (SAS_WINS)"` verbatim in JSON + Markdown), AND tests a noisy positive-mean case where `ci_low <= 0.0` (asserting `verdict == GateVerdict.PASS_WITH_DIFFICULTY`)!
+6. **Negative test — `test_seed_isolation_no_test_seeds_in_arms_llm_or_scheduler`**: AST-scans all `.py` files under `src/swarmbench/arms/`, `src/swarmbench/llm/`, and `src/swarmbench/scheduler/` asserting zero references to benchmark seeds `(101..105, 201..205)`, zero imports of `netflow.instances` or `ressim.instances`, and zero access to private/ground-truth environment attributes (`_instance`, `ground_truth`, `true_conductances`), AND executes `SASArm` and `MASGuidedArm` on an unseen held-out seed (`NetFlowEnv(seed=9001)`, `LOW`) asserting clean completion with `0` overdrafts and `0` corrupted commits!
 
 ---
 

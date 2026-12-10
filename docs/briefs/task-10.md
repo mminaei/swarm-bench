@@ -104,7 +104,11 @@ from swarmbench.llm.models import LLMRequest
 
 
 def tokenize_deterministic(text: str) -> tuple[str, ...]:
-    """Split text into deterministic token units (words, JSON punctuation, whitespace chunks)."""
+    """Split text into deterministic BPE-density subword token units (<= 4-char alphanumeric
+    chunks, <= 3-digit numeric chunks, punctuation, and whitespace chunks:
+    r'[A-Za-z]{1,4}|\\d{1,3}|[^\\sA-Za-z\\d]|\\s+') so dense float/JSON payloads match real
+    frontier BPE token counts without GPL/external binary deps.
+    """
     ...
 
 
@@ -139,27 +143,48 @@ class LLMClient(ABC):
     def dispatch_count(self) -> int:
         return self._dispatch_count
 
+    def estimate_guaranteed_cached_tokens(
+        self, request: LLMRequest, prefix_tokens: tuple[str, ...]
+    ) -> tuple[int, int]:
+        """Return (max_input_tokens_uncached, min_input_tokens_cached) safe for pre-call
+        reservation:
+        - MockLLMClient / ReplayLLMClient: returns exact deterministic (uncached, cached)
+          token split from LCP cache state (zero phantom uncached over-reservation against SAS!).
+        - LiveLLMClient: returns (int(len(prefix_tokens) * 1.20) + 32, 0) to guard against
+          provider BPE variance and cold-replica cache misses while refunding unused reserve
+          upon settle_llm.
+        """
+        return (int(len(prefix_tokens) * 1.20) + 32, 0)
+
     def complete(self, request: LLMRequest, ledger: BudgetLedger) -> LLMResponse:
         """Template method (finalized accounting flow — subclasses implement _dispatch):
-        1. Compute exact prompt_tokens = len(serialize_request_prefix_tokens(request)).
-        2. Reserve worst-case USD from ledger BEFORE calling _dispatch:
+        1. Compute prefix_tokens = serialize_request_prefix_tokens(request) and
+           (max_uncached, min_cached) = self.estimate_guaranteed_cached_tokens(request, prefix_tokens).
+        2. Dynamically clamp generation window near budget exhaustion (preventing confiscation
+           of an arm's final $0.01-$0.05 tail while preserving strict 0 overdrafts):
+           if full (request.max_output_tokens, request.max_thinking_tokens) exceeds
+           ledger.snapshot().remaining_usd, proportionally scale down effective_max_thinking_tokens
+           (down to 0) and effective_max_output_tokens (down to min_viable_output_tokens = 64)
+           to fit remaining_usd, passing the clamped request to BOTH reserve_llm and _dispatch!
+        3. Reserve USD from ledger BEFORE calling _dispatch:
              reservation = ledger.reserve_llm(
                  model_id=request.model_id,
-                 max_input_tokens_uncached=int(prompt_tokens * 1.05) + 16,
-                 max_output_tokens=request.max_output_tokens,
-                 max_thinking_tokens=request.max_thinking_tokens,
+                 max_input_tokens_uncached=max_uncached,
+                 min_input_tokens_cached=min_cached,
+                 max_output_tokens=effective_request.max_output_tokens,
+                 max_thinking_tokens=effective_request.max_thinking_tokens,
                  agent_id=request.agent_id,
                  branch_id=request.branch_id,
                  role=request.role,
                  is_coordination=request.is_coordination,
              )
-           If cap would be exceeded -> BudgetExhaustedError is raised BEFORE _dispatch!
-        3. Call _dispatch(request, prompt_tokens); increment _dispatch_count ONLY if dispatched.
+           If even min_viable_output_tokens (64) exceeds cap -> BudgetExhaustedError is raised BEFORE _dispatch!
+        4. Call _dispatch(effective_request, len(prefix_tokens)); increment _dispatch_count ONLY if dispatched.
            (If local pre-dispatch validation fails before sending, cancel reservation.)
-        4. Settle actual TokenUsage via ledger.settle_llm(reservation, response.usage, ...).
-        5. Write verbatim trace line (request_hash, request, response, usage, usd_cost)
+        5. Settle actual TokenUsage via ledger.settle_llm(reservation, response.usage, ...).
+        6. Write verbatim trace line (request_hash, effective_request, response, usage, usd_cost)
            to self._trace_path if configured.
-        6. Return LLMResponse with settled usd_cost.
+        7. Return LLMResponse with settled usd_cost.
         """
         ...
 
@@ -214,8 +239,12 @@ class MockLLMClient(LLMClient):
   - If asked to act as a prose orchestrator or prose judge (`role in {"orchestrator", "judge"}`), emits realistic English prose summaries (~350–750 output tokens + thinking tokens) and evaluates candidate proposals using `capability.judge_false_accept_prob` (no physical solver inside the judge!).
   - If asked to take an engineering step (with tools like `run_forward`, `run_adjoint`, `run_coarse`, `apply_edit`, `propose_patch`), inspects the latest observation in `request.messages`:
     - Diagnoses defects visible in telemetry with probability `capability.defect_detection_prob`.
-    - Computes parameter/control updates using gradients *if and only if* gradient values appear in the conversation messages (with noise `grad_step_noise_std * (1 + clutter)`), otherwise using finite/heuristic perturbation steps (with noise `unguided_step_noise_std * (1 + clutter)`).
-    - With probability `capability.silent_slip_prob`, produces a realistic slip (e.g. stale/optimistic claimed metric or dropped optional/required key) — IDENTICAL slip probability whether called by `SAS`, `MAS-Prose`, `MAS-TypedGate`, or `MAS-Guided`!
+    - **Active, Symmetric Sensitivity Tool Invocation (CRITICAL NON-CIRCULARITY RULE):** Once visible defects are cleared, if no fresh gradient/sensitivity vector for the current parameters is already present in `request.messages`:
+      * Whenever `run_adjoint` is present in `request.tool_schemas`, `MockLLMClient` actively emits a `ToolCall("run_adjoint", ...)` so `SAS` (and any tool-equipped agent) obtains exact gradients rather than being handicapped relative to harness-injected `MAS-Guided` workers!
+      * Whenever `run_adjoint` is NOT in `request.tool_schemas` (`exact_adjoint_enabled=False`) and `run_coarse` IS in `request.tool_schemas`, `MockLLMClient` actively invokes `run_coarse` directional probes to estimate sensitivities before proposing parameter updates!
+    - Computes parameter/control updates using gradients/directional sensitivities present in `request.messages` (whether obtained via `run_adjoint`, `run_coarse`, or worker prompt slice, with noise `grad_step_noise_std * (1 + clutter)`), falling back to heuristic steps (`unguided_step_noise_std * (1 + clutter)`) only when neither gradients nor sensitivity tools are available.
+    - With probability `capability.silent_slip_prob`, produces a realistic slip (e.g. perturbed/optimistic `claim_metrics` or dropped key) — IDENTICAL slip probability whether called by `SAS`, `MAS-Prose`, `MAS-TypedGate`, or `MAS-Guided`!
+    - **STRICT ANTI-RIGGING PROHIBITION:** Implementers MUST NOT tune `MockAgentCapability` parameters to force `MAS-Guided` to beat `SAS` in Gate S4/S5 (`FAIL (SAS_WINS)` is a valid, honest `MOCK_MECHANICS` outcome!).
 
 ### 3.5 `src/swarmbench/llm/providers.py` & `replay.py`
 - `LiveLLMClient(LLMClient)`:
@@ -249,6 +278,7 @@ class MockLLMClient(LLMClient):
 4. **Negative test — `test_fail_closed_before_dispatch_on_budget_exhausted`**: Sets `BudgetCap(max_usd=0.002, max_solver_units=10.0)` and sends a request whose worst-case reservation is `$0.005`; asserts `BudgetExhaustedError` is raised AND `client.dispatch_count == 0` AND `ledger.snapshot().spent_usd == 0.0`!
 5. **Negative test — `test_live_client_never_performs_unbilled_silent_retries`**: Configures `httpx.MockTransport` to return HTTP 500 on first attempt; asserts `LiveLLMClient` raises immediately after exactly 1 attempt (`attempts == 1`, zero hidden retries!).
 6. **Negative test — `test_mock_policy_has_zero_arm_name_branching`**: Uses AST/source inspection + behavioral invariance test: passing identical `LLMRequest` payloads with different `agent_id` labels (same seed/messages) cannot trigger hardcoded arm-name shortcuts, and `mock_policy.py` contains zero string literals `"MAS-Guided"`, `"MAS-Prose"`, `"SAS"`.
+7. `test_mock_policy_invokes_sensitivity_tools_without_harness_injection`: Sends a post-defect engineering `LLMRequest` with no pre-injected gradients in `messages`: asserts `MockLLMClient` emits a `run_adjoint` tool call when `run_adjoint` is in `tool_schemas`, and emits `run_coarse` probing calls when `run_adjoint` is omitted (`TOOL_SCHEMAS_NO_ADJOINT`), proving `SAS` is never starved of gradient guidance in mock mode!
 
 ### `tests/unit/test_mock_replay.py`
 1. `test_mock_execution_bit_for_bit_reproducible_and_replays_cleanly`: Runs a 5-turn scripted mock conversation twice with `seed=101`, writing `traces.jsonl`; asserts both runs are bit-for-bit identical, then executes `ReplayLLMClient` from `traces.jsonl` and asserts identical outputs, token counts, and `usd_cost` (`0.0` diff, `real_api_spend_usd == 0.0`).

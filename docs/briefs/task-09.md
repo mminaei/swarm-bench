@@ -1,7 +1,7 @@
 # Implementation Brief — Task 09: Track 1 `ressim` Adapter & 4-Scenario Adversarial Chaos Suite
 
 - **Phase:** Phase 3 — Dual-Track Environments & Chaos Suite
-- **Dependencies:** `Task 04`, `Task 05`, `Task 06`, `Task 08`
+- **Dependencies:** `Task 02`, `Task 04`, `Task 05`, `Task 06`, `Task 07`, `Task 08`
 - **Spec References:** `01-swarm-benchmark-spec.md` §5 (Track 1 `ressim` Fast Multi-Well Proving Ground, Graceful Degradation `RESSIM_NOT_INSTALLED`, Adversarial Chaos Suite), §8 (Gate S2), §9 (Task 09)
 - **Clarifications Referenced:** `docs/DEVIATIONS.md` C2, C3, C5
 
@@ -59,7 +59,7 @@ Verified `ressim 0.1.0` API bindings used inside `adapter.py` (imported lazily i
 - **Parameters & Controls mapped into `ModelState`:**
   - `params`: `perm_mult_q0`..`perm_mult_q3` ($\in [0.1, 10.0]$, expanded to 225 cells via `(225, 4)` quadrant indicator `expansion_matrix` passed to `ressim.adjoint.PermMultiplierSpec`)!
   - `controls`: `bhp_P0`..`bhp_P3` (producer BHP limits in MPa, mapped to Pa inside `CaseSpec`, $\in [8.0, 18.0]\,\text{MPa}$) + `inj_rate_I1` ($\in [50.0, 400.0]\,\text{m}^3/\text{day}$).
-  - `discrete` (3 Volve/SPE10-modeled traps, seeded deterministically for seeds `201..205`):
+  - `discrete` (3 Volve/SPE10-modeled traps, procedurally generated from `np.random.default_rng(seed)` for any integer `seed`, with `201..205` as the official frozen benchmark set):
     1. `minpv_enabled` (required key, nominal `True`; when dropped or `False`, a dead corner block receives unphysical `poro=1e-7` causing `exit 0` with broken material balance / invalid pore volume).
     2. `bhp_unit_mode` (required key, nominal `"SI_MPA"`; injected defect `"FIELD_PSI_MISMATCH"` converts BHP with wrong scale factor `6894.76` instead of `1e6`, starving or reversing wells).
     3. `producer_control_mode_P<k>` (nominal `"BHP"`; injected defect `"BACKFLOW_HIGH_BHP"` sets `bhp_limit > p_init`, causing producer backflow).
@@ -115,8 +115,14 @@ class ChaosSuite:
     def __init__(self, *, trials_per_scenario: int = 5, base_seed: int = 9000) -> None: ...
 
     def run(self, env_factory: Callable[[int], EngineeringEnv]) -> ChaosSuiteReport:
-        """Executes all 4 scenarios across MAS-Prose (mutable workspace + noisy judge),
-        MAS-TypedGate (MVCC + MergeGate), and MAS-Guided (MVCC + MergeGate + Scheduler):
+        """Executes all 4 scenarios across MAS-Prose (shared swarmbench.state.MutableWorkspace
+        + noisy judge), MAS-TypedGate (TypedStateStore + MergeGate(require_claim_metrics=True)),
+        and MAS-Guided (TypedStateStore + MergeGate(require_claim_metrics=True) + CreditScheduler):
+        0. Clean baseline initialization: Each trial derives a clean, invariant-satisfying baseline
+           ModelState (repairing initial startup discrete faults on env.initial_state() and asserting
+           env.score_final_oracle(baseline).invariants_passed is True BEFORE injecting the attack!)
+           so main_invariant_ok measures resistance to adversarial corruption rather than pre-existing
+           startup faults.
         1. CONCURRENT_OVERWRITE_RACE: Two worker threads synchronized via threading.Barrier(2)
            read the same base state and concurrently write conflicting values to the same key.
            - Mutable workspace: silent last-write-wins clobber (corrupted_commit_landed=True!).

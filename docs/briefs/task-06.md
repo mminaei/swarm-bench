@@ -207,7 +207,11 @@ class EngineeringEnv(ABC):
 
     @abstractmethod
     def score_final_oracle(self, state: ModelState) -> EnvScoreBreakdown:
-        """Independent post-run oracle grading (fail-closed 0.0 on any invariant violation)."""
+        """Independent post-run oracle grading (fail-closed 0.0 on any invariant violation).
+        MUST execute an internal unbilled solve WITHOUT incrementing self._forward_call_count
+        (so self.call_counts strictly reflects in-run billed agent/gate/scheduler calls)
+        and MUST NEVER be exposed as an agent tool.
+        """
 
     def evaluate_for_gate(
         self,
@@ -278,6 +282,8 @@ class SensitivityEngine:
         tier2_method: Tier2Method = Tier2Method.COARSE_FD,
         fd_rel_step: float = 1e-5,
         sobol_n_trajectories: int = 2,
+        max_budget_fraction: float = 0.15,
+        full_per_param_fd: bool = False,
         seed: int = 0,
     ) -> None: ...
 
@@ -295,12 +301,14 @@ class SensitivityEngine:
           computes scale-normalized L2 norm:
             g_b = sqrt(sum_{k in b} ((hi_k - lo_k) * dJ/dphi_k)^2) / sqrt(|b|)
           so parameters with different physical units are comparable!
-        - TIER_2_BLACKBOX: NEVER calls env.evaluate_adjoint!
-          * COARSE_FD: evaluates coarse proxy at perturbed states along deterministic
-            branch directions (central difference (f(x+h*d) - f(x-h*d)) / (2*h) for
-            per-branch subspace probe directions + full per-parameter central FD when
-            budget permits, each eval billed 0.25 SU via env.evaluate_coarse!).
-            Respects parameter bounds (shifts step inward if near boundary).
+        - TIER_2_BLACKBOX: NEVER calls env.evaluate_adjoint! Caps screening spend per
+          compute() call to max_su = max_budget_fraction * ledger.snapshot().remaining_solver_units
+          (default <= 15% of remaining SU so Tier-2 screening never cannibalizes worker solver budget!):
+          * COARSE_FD: evaluates coarse proxy along deterministic scale-normalized branch
+            subspace probe directions within max_su (1 baseline + orthogonal directional probes
+            per branch, ~2.25-4.5 SU total), running full per-parameter central FD ONLY when
+            full_per_param_fd=True (or remaining budget within max_su covers 2 * n_vars * 0.25 SU),
+            each eval billed 0.25 SU via env.evaluate_coarse! Respects parameter bounds.
           * SOBOL_SCREENING: generates deterministic low-discrepancy base points via
             scipy.stats.qmc.Sobol(d=n_branches, scramble=True, seed=self.seed) and
             computes Morris/Sobol elementary effects per branch via env.evaluate_coarse
@@ -326,8 +334,9 @@ def verify_gradient_central_fd(
     For each parameter/control key k and each h in step_sizes:
       fd_k(h) = (J(phi + h*e_k) - J(phi - h*e_k)) / (2*h)
       rel_err_k(h) = |grad_k - fd_k(h)| / max(|grad_k|, |fd_k(h)|, abs_floor)
-    A key passes iff min_{h in step_sizes} rel_err_k(h) < rel_tol (handles floating-point
-    cancellation at very small h while verifying true O(h^2) truncation convergence!).
+    A key passes iff min_{h in step_sizes} rel_err_k(h) < rel_tol AND at least two distinct
+    step sizes in step_sizes satisfy rel_err_k(h) < 10.0 * rel_tol (preventing single-step
+    cancellation flukes while verifying O(h^2) truncation convergence!).
     """
     ...
 ```
@@ -348,14 +357,14 @@ def verify_gradient_central_fd(
 
 ## 5. Exact Unit & Integration Tests (`tests/unit/test_sensitivity.py`)
 
-Build a self-contained **Coupled Nonlinear Analytic Test Fixture** (`CoupledNonlinearTestEnv(EngineeringEnv)` with 4 coupled branches, 8 continuous parameters + 4 controls, nonlinear cross-branch terms $\sum_{a \ne b} c_{ab} \phi_a \sin(\phi_b)$ solved via coupled implicit equilibrium $F(x, \phi) = 0$ with exact discrete adjoint $\lambda^T (\partial F / \partial \phi)$ AND a slightly simplified coarse proxy with known analytical gradient!). Pass ALL tests:
-1. `test_tier1_adjoint_matches_3step_central_fd_below_1e6`: Runs `verify_gradient_central_fd(..., target="full_adjoint", step_sizes=(1e-5, 1e-6, 1e-7), rel_tol=1e-6)` on `CoupledNonlinearTestEnv`; asserts `result.passed is True` and `result.max_rel_error < 1e-6`.
-2. `test_tier2_coarse_fd_matches_proxy_analytic_gradient_below_1e6`: Verifies Tier-2 central FD on the coarse proxy matches the proxy's analytical gradient to `< 1e-6` relative error across all keys.
+Build a self-contained **Coupled Nonlinear Analytic Test Fixture** (`CoupledNonlinearTestEnv(EngineeringEnv)` with 4 coupled branches, 8 continuous parameters + 4 controls, nonlinear cross-branch terms $\sum_{a \ne b} c_{ab} \phi_a \sin(\phi_b)$ solved via coupled implicit equilibrium $F(x, \phi) = 0$ to Newton residual $\|F\|_\infty < 10^{-13}$ with exact discrete adjoint $\lambda^T (\partial F / \partial \phi)$ AND a slightly simplified coarse proxy with known analytical gradient!). Pass ALL tests:
+1. `test_tier1_adjoint_matches_3step_central_fd_below_1e6`: Runs `verify_gradient_central_fd(..., target="full_adjoint", step_sizes=(1e-5, 1e-6, 1e-7), rel_tol=1e-6)` on `CoupledNonlinearTestEnv`; asserts non-trivial active gradients (`min(|g| for g in grad.values()) > 1e-4`), `result.passed is True`, and `result.max_rel_error < 1e-6`.
+2. `test_tier2_coarse_fd_matches_proxy_analytic_gradient_below_1e6`: Runs Tier-2 `COARSE_FD` (`full_per_param_fd=True, max_budget_fraction=1.0`) on the coarse proxy and verifies central FD matches the proxy's analytical gradient to `< 1e-6` relative error across all keys, AND verifies default `max_budget_fraction=0.15` keeps runtime screening spend `<= 15%` of a `60.0`-SU `MEDIUM` cap.
 3. `test_tier2_sobol_screening_deterministic_and_ranks_branches`: Runs `SOBOL_SCREENING` twice with same seed (asserts bit-for-bit identical output) and verifies top-2 highest-sensitivity branches match Tier-1 exact ranking (Spearman $\rho \ge 0.80$).
 4. `test_tier1_and_tier2_billing_exact_in_budget_ledger`: Asserts Tier 1 bills exactly `1.5` SU (`env.call_counts["adjoint"] == 1`) and Tier 2 bills exactly `0.25 * n_evals` SU (`env.call_counts["coarse"] == n_evals`) with 0 discrepancies.
 5. **Negative test — `test_tier2_never_calls_evaluate_adjoint_when_disabled`**: Sets `exact_adjoint_enabled=False`; asserts Tier 1 immediately raises `AdjointDisabledError` at `0.0` SU billed, while Tier 2 (`COARSE_FD` and `SOBOL_SCREENING`) succeeds with `env.call_counts["adjoint"] == 0`!
 6. **Negative test — `test_fd_verifier_fails_when_adjoint_sign_or_term_is_corrupted`**: Perturbs one entry of the analytic gradient by `1%` (or flips sign) and asserts `verify_gradient_central_fd` returns `passed=False` naming the exact corrupted `worst_key`!
-7. **Negative test — `test_tier2_respects_budget_cap_zero_overdraft`**: Runs Tier 2 against a tight `BudgetCap(max_usd=1.0, max_solver_units=1.0)` (allowing at most 4 coarse evals); asserts zero overdraft (`spent_solver_units <= 1.0`) and clean `BudgetExhaustedError` or bounded partial return!
+7. **Negative test — `test_tier2_respects_budget_cap_zero_overdraft`**: Runs Tier 2 (`max_budget_fraction=1.0`) against a tight `BudgetCap(max_usd=1.0, max_solver_units=1.0)` (allowing at most 4 coarse evals); asserts all 4 allowed evaluations executed (`spent_solver_units == 1.0`, `env.call_counts["coarse"] == 4` — non-vacuous cap hit!) with zero overdraft and clean bounded partial return!
 
 ---
 

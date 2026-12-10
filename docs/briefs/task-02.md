@@ -140,6 +140,7 @@ class LedgerEntry:
     thinking_tokens: int = 0
     usd_cost: float = 0.0
     is_coordination: bool = False
+    coordination_tokens: int = 0
     # Solver fields (populated when kind == SOLVER_CALL)
     solver_op: SolverOpKind | None = None
     solver_units: float = 0.0
@@ -252,6 +253,7 @@ class BudgetLedger:
         *,
         model_id: str,
         max_input_tokens_uncached: int,
+        min_input_tokens_cached: int = 0,
         max_output_tokens: int,
         max_thinking_tokens: int = 0,
         agent_id: str,
@@ -259,7 +261,9 @@ class BudgetLedger:
         role: str,
         is_coordination: bool = False,
     ) -> LLMReservation:
-        """Atomically reserve worst-case USD cost before dispatching an LLM call.
+        """Atomically reserve worst-case USD cost before dispatching an LLM call, pricing
+        guaranteed prefix-cached tokens (min_input_tokens_cached >= 0) at input_cached_per_1m_usd
+        and remaining uncached tokens at input_uncached_per_1m_usd.
         Raises BudgetExhaustedError if spent + reserved + cost > cap.max_usd.
         """
         ...
@@ -271,9 +275,13 @@ class BudgetLedger:
         *,
         latency_s: float,
         call_id: str | None = None,
+        coordination_subtokens: int | None = None,
         metadata: dict[str, str | int | float | bool] | None = None,
     ) -> LedgerEntry:
         """Settle an active LLM reservation to actual usage, releasing unused reserve.
+        Computes entry.coordination_tokens as usage.total_tokens when reservation.is_coordination
+        is True and coordination_subtokens is None, else explicit coordination_subtokens (validated
+        0 <= coordination_subtokens <= usage.total_tokens; default 0 when not is_coordination).
         If actual_usd unexpectedly exceeds cap.max_usd (e.g. live provider over-generation),
         records the entry verbatim with overdraft_detected=True, sets ledger overdraft flag,
         writes to ledger.jsonl, and raises BudgetExhaustedError('overdraft_post_settle', ...).
@@ -312,6 +320,13 @@ class BudgetLedger:
     def solver_units_by_branch(self) -> dict[str, float]: ...
     def coordination_token_share(self) -> float:
         """Return coordination_tokens / total_tokens (0.0 if total_tokens == 0)."""
+        ...
+
+    def scoped(self, sub_cap: BudgetCap) -> BudgetLedger:
+        """Return a thread-safe ScopedBudgetLedger view enforcing local sub_cap
+        (spent_local + reserved_local + delta <= sub_cap) BEFORE atomically delegating
+        reserve_*/settle_*/cancel_* to this root BudgetLedger and single ledger.jsonl.
+        """
         ...
 ```
 
@@ -396,8 +411,8 @@ def write_run_artifacts(
 Write and pass ALL of the following tests:
 1. `test_exact_cached_vs_uncached_pricing_arithmetic`: Bills mixed `(uncached=12_345, cached=98_765, output=2_345, thinking=1_111)` on `mock-frontier-v1` and `claude-sonnet-4-20250514`, verifying exact `Decimal` match (`<= 1e-12`) AND proving cached tokens cost strictly less than uncached tokens (10x cheaper on `mock-frontier-v1`).
 2. `test_solver_unit_accounting_forward_adjoint_coarse`: Reserves & settles 2 forward (`2.0`), 1 adjoint (`1.5`), and 3 coarse (`0.75`), verifying `spent_solver_units == 4.25` and per-branch breakdown.
-3. `test_reservation_releases_unused_usd_on_settlement`: Reserves worst-case `max_output_tokens=2000` (all uncached), settles with 90% cached input and 200 output tokens, and asserts `remaining_usd` recovers the exact unspent delta.
-4. `test_concurrent_workers_zero_overdraft_stress`: Launches 8 threads synchronized via `threading.Barrier(8)` hammering a tight `BudgetCap(max_usd=0.05, max_solver_units=10.0)` with mixed LLM and solver calls; asserts `spent_usd <= 0.05`, `spent_solver_units <= 10.0`, `reserved == 0.0`, `overdraft_detected is False`, and every settled entry appears in `ledger.jsonl`.
+3. `test_reservation_releases_unused_usd_on_settlement`: Verifies `min_input_tokens_cached` reserves prefix tokens at the cached rate rather than the uncached rate, settles mixed usage + `coordination_subtokens`, and asserts `remaining_usd` and `coordination_tokens` match exact arithmetic.
+4. `test_concurrent_workers_zero_overdraft_stress`: Launches 8 threads synchronized via `threading.Barrier(8)` submitting total attempted demand `>= 3x` a tight `BudgetCap(max_usd=0.05, max_solver_units=10.0)` with mixed LLM and solver calls (including `ledger.scoped(sub_cap)` worker views); asserts `BudgetExhaustedError` is raised at least once, `0.035 <= spent_usd <= 0.05` or `7.0 <= spent_solver_units <= 10.0` (proving non-vacuous cap contention), `reserved == 0.0`, `overdraft_detected is False`, and every settled entry appears in `ledger.jsonl`.
 5. `test_provenance_writer_outputs_required_fields`: Calls `capture_provenance` and `write_run_artifacts` into `tmp_path`, asserting `config.json` and `provenance.json` contain `git_commit`, `git_dirty`, `seed`, `problem_spec_sha256`, `model_id`, `pricing_sha256`, `execution_mode`, and `installed_packages`.
 6. `test_real_api_spend_zero_in_mock_mode_nonzero_in_live_mode`: Verifies `snapshot().real_api_spend_usd == 0.0` in `MOCK_MECHANICS` while `spent_usd > 0.0`, and `real_api_spend_usd == spent_usd` in `LIVE_LLM_MEASURED`.
 7. **Negative test — `test_hard_fail_closed_before_usd_overdraft`**: Sets `max_usd=0.01`, consumes `$0.008`, then attempts to reserve `$0.003`; MUST raise `BudgetExhaustedError` (`resource="usd"`), leaving `spent_usd == 0.008`, `reserved_usd == 0.0`, and `ledger.jsonl` unchanged!

@@ -107,7 +107,7 @@ def aggregate_verdict(checks: tuple[GateCheck, ...]) -> tuple[GateVerdict, str]:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +152,21 @@ def paired_bootstrap_ci(
     """Compute paired bootstrap 95% percentile CI for mean(x_i - y_i) over matched seeds.
     Raises ValueError if len(x) != len(y), len(x) == 0, or any value is non-finite.
     Uses deterministic np.random.default_rng(seed) — zero global RNG mutation.
+    """
+    ...
+
+
+def paired_bootstrap_ci_by_seed(
+    x_by_seed: Mapping[int, float],
+    y_by_seed: Mapping[int, float],
+    *,
+    n_resamples: int = 10_000,
+    alpha: float = 0.05,
+    seed: int = 20260101,
+) -> PairedBootstrapResult:
+    """Validate set(x_by_seed.keys()) == set(y_by_seed.keys()) (non-empty) and align
+    pairs strictly in sorted(seed) order before delegating to paired_bootstrap_ci,
+    preventing silent seed-order misalignment across parallel runs.
     """
     ...
 ```
@@ -235,8 +250,10 @@ def scan_markdown_for_unsupported_claims(
 
 def run_honesty_firewall(repo_root: Path) -> list[ClaimViolation]:
     """Run all parity checks across benchmarks/reports/gate-s*.json (when present;
-    if benchmarks/reports/ does not exist yet in early phases, skips report loop without error)
-    and claim scans across README.md and any existing benchmarks/reports/*.md.
+    if benchmarks/reports/ does not exist yet in early phases, skips report loop without error),
+    verify SUMMARY.md and summary.json (when present) preserve every gate's exact verdict_detail
+    (including FAIL (SAS_WINS) and PASS WITH DIFFICULTY) and execution_mode verbatim,
+    and run claim scans across README.md and any existing benchmarks/reports/*.md.
     Returns empty list iff clean.
     """
     ...
@@ -262,7 +279,7 @@ def run_honesty_firewall(repo_root: Path) -> list[ClaimViolation]:
 1. `test_aggregate_verdict_fail_closed_and_sas_wins`: Verifies `FIXED` failure -> `FAIL`, `CALIBRATE` failure with `verdict_tag="SAS_WINS"` -> `(GateVerdict.FAIL, "FAIL (SAS_WINS)")`, marginal `CALIBRATE` -> `PASS WITH DIFFICULTY`, `SKIPPED` optional track + passing required checks -> `PASS`.
 2. `test_paired_bootstrap_ci_determinism_and_correctness`: Verifies bit-for-bit identical results on repeated calls, `ci_low == ci_high == 0.0` on identical paired inputs, positive CI excluding 0 on shifted pairs, and exact `iqr == q75 - q25`.
 3. `test_write_gate_report_and_roundtrip_parity`: Writes a `GateReport` in `MOCK_MECHANICS` mode to `tmp_path`, verifies `GateReport.from_dict` roundtrip AND `verify_json_md_parity(json_path, md_path) == []`.
-4. **Negative test — `test_paired_bootstrap_rejects_mismatched_empty_or_nan`**: Asserts mismatched lengths, empty sequences, or `NaN`/`Inf` inputs raise `ValueError`.
+4. **Negative test — `test_paired_bootstrap_rejects_mismatched_empty_or_nan`**: Asserts mismatched lengths, mismatched seed keys in `paired_bootstrap_ci_by_seed`, empty sequences, or `NaN`/`Inf` inputs raise `ValueError`, and verifies `paired_bootstrap_ci_by_seed` aligns scrambled seed-dict insertion orders identically.
 
 ### `tests/unit/test_claims_grep.py`
 1. `test_repo_passes_honesty_firewall`: Runs `run_honesty_firewall(REPO_ROOT)` on the real repository and asserts `violations == []`.
