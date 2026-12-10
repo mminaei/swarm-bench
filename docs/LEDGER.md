@@ -1,0 +1,22 @@
+# `swarm-bench` Task Ledger
+
+Single source of progress truth across planning, review, and implementation runs.
+
+**Status Values:** `PLANNED` | `BRIEF_REVIEWED` | `IN_PROGRESS` | `DONE` | `BLOCKED`
+
+| id | title | phase | status | brief_file | acceptance_result |
+|---|---|---|---|---|---|
+| Task 01 | Repository scaffold, `pyproject.toml`, CLI, `pricing.toml`, `README.md` | Phase 0 | PLANNED | `docs/briefs/task-01.md` | PENDING |
+| Task 02 | `BudgetLedger` & `RunProvenance` writer | Phase 0 | PLANNED | `docs/briefs/task-02.md` | PENDING |
+| Task 03 | Shared gate harness & honesty firewall | Phase 0 | PLANNED | `docs/briefs/task-03.md` | PENDING |
+| Task 04 | MVCC `TypedStateStore`, `StatePatch`, conflict detection, `revert()`, `bisect()` | Phase 1 | PLANNED | `docs/briefs/task-04.md` | PENDING |
+| Task 05 | Deterministic `MergeGate` engine | Phase 1 | PLANNED | `docs/briefs/task-05.md` | PENDING |
+| Task 06 | `EngineeringEnv` contract & Tiered Sensitivity Engine (T1/T2) | Phase 2 | PLANNED | `docs/briefs/task-06.md` | PENDING |
+| Task 07 | Sensitivity-Guided `CreditScheduler` | Phase 2 | PLANNED | `docs/briefs/task-07.md` | PENDING |
+| Task 08 | Track 2 `netflow` coupled nonlinear network + exact adjoint + coarse proxy | Phase 3 | PLANNED | `docs/briefs/task-08.md` | PENDING |
+| Task 09 | Track 1 `ressim` fast multi-well adapter + 4-scenario Adversarial Chaos Suite | Phase 3 | PLANNED | `docs/briefs/task-09.md` | PENDING |
+| Task 10 | Provider-agnostic LLM client + deterministic mock/replay harness | Phase 4 | PLANNED | `docs/briefs/task-10.md` | PENDING |
+| Task 11 | Baseline arms: Arm A (`SAS`) & Arm B (`MAS-Prose`) | Phase 4 | PLANNED | `docs/briefs/task-11.md` | PENDING |
+| Task 12 | Proposed arms: Arm C (`MAS-TypedGate`) & Arm D (`MAS-Guided` T1/T2) | Phase 4 | PLANNED | `docs/briefs/task-12.md` | PENDING |
+| Task 13 | Gates S1–S5 benchmark runners & paired bootstrap CIs | Phase 5 | PLANNED | `docs/briefs/task-13.md` | PENDING |
+| Task 14 | Report & chart generator + end-to-end `$0` mock validation | Phase 5 | PLANNED | `docs/briefs/task-14.md` | PENDING |
