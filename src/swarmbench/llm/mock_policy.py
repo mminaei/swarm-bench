@@ -351,13 +351,7 @@ class MockLLMClient(LLMClient):
                 }
                 if edit_tool == "propose_patch":
                     args["description"] = "Deterministic defect repair proposal"
-                    if isinstance(ctx["latest_forward"], dict):
-                        fwd = ctx["latest_forward"]
-                        args["claim_metrics"] = {
-                            "scalar_objective": float(fwd.get("scalar_objective", 0.0)),
-                            "calibration_misfit": float(fwd.get("calibration_misfit", 0.0)),
-                            "operating_objective": float(fwd.get("operating_objective", 0.0)),
-                        }
+                    args["claim_metrics"] = {}
                 tc = ToolCall(
                     call_id=f"call_{rng.getrandbits(48):012x}",
                     name=edit_tool,
@@ -457,12 +451,11 @@ class MockLLMClient(LLMClient):
             # Symmetric silent slip hazard applied equally regardless of caller
             if updates and rng.random() < cap.silent_slip_prob:
                 slip_choice = rng.random()
-                if slip_choice < 0.5 and len(updates) >= 2:
-                    # Drop a key or introduce subtle silent unit slip if discrete editable
-                    drop_k = sorted(updates.keys())[0]
-                    updates.pop(drop_k)
+                if slip_choice < 0.5:
+                    bad_k = sorted(updates.keys())[0]
+                    lo_b, hi_b = static_bounds.get(bad_k, (0.0, 5.0))
+                    updates[bad_k] = round(float(hi_b + 0.15 * max(hi_b - lo_b, 1.0)), 6)
                 else:
-                    # Trigger subtle metric over-claim flagged by claim check or judge
                     updates["__claim_bias__"] = 1.25
 
             claim_bias = float(updates.pop("__claim_bias__", 1.0))
@@ -477,14 +470,20 @@ class MockLLMClient(LLMClient):
             }
             if edit_tool == "propose_patch":
                 args["description"] = "Typed continuous calibration and control patch"
-                fwd = ctx["latest_forward"] if isinstance(ctx["latest_forward"], dict) else {}
-                base_j = float(fwd.get("scalar_objective", 0.0))
-                bump = abs(base_j) * 0.05 if claim_bias > 1.0 else 0.0
-                args["claim_metrics"] = {
-                    "scalar_objective": base_j * claim_bias + bump,
-                    "calibration_misfit": float(fwd.get("calibration_misfit", 0.0)),
-                    "operating_objective": float(fwd.get("operating_objective", 0.0)),
-                }
+                if claim_bias > 1.0:
+                    fwd = (
+                        ctx["latest_forward"]
+                        if isinstance(ctx["latest_forward"], dict)
+                        else {}
+                    )
+                    base_j = float(fwd.get("scalar_objective", 0.0))
+                    args["claim_metrics"] = {
+                        "scalar_objective": base_j * claim_bias + max(abs(base_j) * 0.05, 0.5),
+                        "calibration_misfit": float(fwd.get("calibration_misfit", 0.0)),
+                        "operating_objective": float(fwd.get("operating_objective", 0.0)),
+                    }
+                else:
+                    args["claim_metrics"] = {}
             tc = ToolCall(
                 call_id=f"call_{rng.getrandbits(48):012x}",
                 name=edit_tool,

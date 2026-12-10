@@ -1,0 +1,517 @@
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from swarmbench.arms.base import (
+    ArmConfig,
+    ArmRunner,
+    ArmRunResult,
+    persist_arm_artifacts,
+    summarize_ledger_shares,
+)
+from swarmbench.arms.tools import (
+    TOOL_SCHEMAS_TYPED_ALL,
+    TOOL_SCHEMAS_TYPED_NO_ADJOINT,
+    EnvToolBox,
+    adjoint_to_compact_dict,
+    branch_qualified_keys,
+    forward_to_compact_dict,
+    updates_dict_to_patch_ops,
+)
+from swarmbench.config import ArmName, BudgetCap
+from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
+from swarmbench.gates.merge_gate import MergeGate
+from swarmbench.ledger.budget import BudgetLedger
+from swarmbench.ledger.models import BudgetExhaustedError
+from swarmbench.llm.client import LLMClient
+from swarmbench.llm.models import ChatMessage, LLMRequest
+from swarmbench.llm.tokenizer import tokenize_deterministic
+from swarmbench.state.models import ModelState, StatePatch
+from swarmbench.state.store import CommitOutcome, TypedStateStore
+
+_TYPED_WORKER_SYS_PROMPT = (
+    "You are an autonomous branch specialist operating over a strict typed state store with "
+    "deterministic physical verification. You own ONLY your assigned branch keys. Repair any "
+    "discrete domain/unit anomalies first, use exact or coarse sensitivities to propose strictly "
+    "bounded continuous improvements, and emit compact typed propose_patch calls anchored to "
+    "base_commit. Never invent claim_metrics unless verified."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BranchProposalResult:
+    branch_id: str
+    agent_id: str
+    patch: StatePatch | None
+    cand_hash: str | None
+    usd_spent: float
+    exploration_su_spent: float
+    simulated_latency_s: float
+    exhausted: bool
+
+
+def _compact_feedback(outcome: CommitOutcome) -> dict[str, Any]:
+    if outcome.status == "GATE_REJECTED" and outcome.gate_rejection is not None:
+        return {
+            "status": "GATE_REJECTED",
+            "rejections": outcome.gate_rejection.get("rejections", []),
+        }
+    if outcome.conflict is not None:
+        return {
+            "status": outcome.status,
+            "code": outcome.conflict.code,
+            "conflicting_keys": list(outcome.conflict.conflicting_keys),
+            "head_commit": outcome.conflict.head_commit,
+        }
+    return {"status": outcome.status}
+
+
+def run_typed_worker_branch(
+    *,
+    env: EngineeringEnv,
+    llm: LLMClient,
+    branch_ledger: BudgetLedger,
+    branch: SubproblemBranchSpec,
+    base_commit: str,
+    base_state: ModelState,
+    round_idx: int,
+    config: ArmConfig,
+    thread_messages: list[ChatMessage],
+    allow_adjoint_tool: bool,
+    injected_grad: dict[str, float] | None = None,
+    feedback: dict[str, Any] | None = None,
+) -> BranchProposalResult:
+    """Execute one branch worker turn inside its scoped ledger, returning a typed StatePatch."""
+    agent_id = f"worker-{branch.branch_id}"
+    tool_schemas = TOOL_SCHEMAS_TYPED_ALL if allow_adjoint_tool else TOOL_SCHEMAS_TYPED_NO_ADJOINT
+    toolbox = EnvToolBox(
+        env,
+        branch_ledger,
+        agent_id=agent_id,
+        branch_id=branch.branch_id,
+        role="worker",
+    )
+    allowed_keys = branch_qualified_keys(branch)
+    snap_before = branch_ledger.snapshot()
+    sim_latency = 0.0
+    exhausted = False
+
+    local_state = base_state
+    last_fwd: dict[str, Any] | None = None
+    last_adj: dict[str, Any] | None = None
+    last_coarse_grad: dict[str, float] | None = None
+    last_coarse_hash: str | None = None
+
+    if injected_grad:
+        branch_grad = {k: round(float(v), 6) for k, v in injected_grad.items() if k in allowed_keys}
+        if branch_grad:
+            last_adj = {
+                "state_hash": base_state.state_hash(),
+                "grad_scalar_objective": branch_grad,
+            }
+
+    proposed_patch: StatePatch | None = None
+    cand_hash: str | None = None
+
+    try:
+        # Allow multi-step local refinement proportional to allocated solver grant
+        # (higher-priority branches with larger SU grants can explore before proposing)
+        grant_su = snap_before.remaining_solver_units
+        max_substeps = 3 if grant_su >= 4.0 else 2
+        for substep in range(max_substeps):
+            state_view = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
+            header_dict: dict[str, Any] = {
+                "branch_id": branch.branch_id,
+                "round": round_idx,
+                "base_commit": base_commit,
+                "feedback": feedback if substep == 0 else None,
+            }
+            turn_payload: dict[str, Any] = {
+                **header_dict,
+                **state_view,
+            }
+            if last_fwd is not None:
+                turn_payload["latest_forward"] = last_fwd
+            if last_adj is not None:
+                turn_payload["latest_adjoint"] = last_adj
+            if last_coarse_grad is not None and last_coarse_hash is not None:
+                turn_payload["directional_gradients"] = last_coarse_grad
+                turn_payload["state_hash"] = last_coarse_hash
+
+            user_msg = ChatMessage(role="user", content=json.dumps(turn_payload, sort_keys=True))
+            thread_messages.append(user_msg)
+
+            req = LLMRequest(
+                model_id=config.model_id,
+                temperature=config.temperature,
+                system_prompt=f"{_TYPED_WORKER_SYS_PROMPT}\nBranch={branch.branch_id}",
+                tool_schemas=tool_schemas,
+                messages=tuple(thread_messages),
+                max_output_tokens=min(512, config.max_output_tokens),
+                max_thinking_tokens=min(256, config.max_thinking_tokens),
+                agent_id=agent_id,
+                branch_id=branch.branch_id,
+                role="worker",
+                thread_id=f"branch-{branch.branch_id}",
+                is_coordination=False,
+            )
+            header_json = json.dumps(header_dict, sort_keys=True, separators=(",", ":"))
+            header_toks = len(tokenize_deterministic(header_json))
+            # Reserve approx upper bound of typed coord tokens; exact clamped post-call isn't needed
+            # because worker only exchanges compact JSON headers & patches.
+            resp = llm.complete(
+                req,
+                branch_ledger,
+                coordination_subtokens=min(header_toks + 48, req.max_output_tokens + header_toks),
+            )
+            sim_latency += resp.simulated_latency_s
+            thread_messages.append(
+                ChatMessage(
+                    role="assistant",
+                    content=resp.content
+                    or json.dumps([tc.name for tc in resp.tool_calls], sort_keys=True),
+                )
+            )
+
+            if not resp.tool_calls:
+                break
+
+            tc = resp.tool_calls[0]
+            if tc.name == "propose_patch":
+                upd = tc.arguments.get("updates")
+                upd_dict = upd if isinstance(upd, dict) else {}
+                ops = updates_dict_to_patch_ops(local_state, upd_dict, allowed_keys=allowed_keys)
+                if ops:
+                    raw_claims = tc.arguments.get("claim_metrics")
+                    claims: dict[str, float] = {}
+                    if isinstance(raw_claims, dict):
+                        for ck, cv in raw_claims.items():
+                            if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                                claims[str(ck)] = float(cv)
+                    patch = StatePatch(
+                        patch_id=f"{branch.branch_id}-r{round_idx}-s{substep}",
+                        base_commit=base_commit,
+                        branch_id=branch.branch_id,
+                        agent_id=agent_id,
+                        ops=ops,
+                        claim_metrics=claims,
+                    )
+                    proposed_patch = patch
+                    new_state, _ = toolbox.apply_edit(
+                        local_state, upd_dict, allowed_keys=allowed_keys
+                    )
+                    cand_hash = new_state.state_hash()
+                    thread_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name="propose_patch",
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(
+                                {"queued_patch_id": patch.patch_id, "num_ops": len(ops)},
+                                sort_keys=True,
+                            ),
+                        )
+                    )
+                break
+
+            # Keep >= 1.0 SU inside branch_ledger reserved for MergeGate verification
+            rem_su = branch_ledger.snapshot().remaining_solver_units
+            tool_out: dict[str, Any]
+            if tc.name == "run_adjoint":
+                if rem_su < 2.5:
+                    tool_out = {"skipped": "reserved_for_merge_gate"}
+                    thread_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name="run_adjoint",
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(tool_out, sort_keys=True),
+                        )
+                    )
+                    break
+                adj = toolbox.run_adjoint(local_state)
+                sim_latency += adj.wall_time_s
+                last_fwd = forward_to_compact_dict(adj.forward)
+                last_adj = adjoint_to_compact_dict(adj)
+                tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
+            elif tc.name == "run_coarse":
+                if rem_su < 1.25:
+                    tool_out = {"skipped": "reserved_for_merge_gate"}
+                    thread_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name="run_coarse",
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(tool_out, sort_keys=True),
+                        )
+                    )
+                    break
+                max_p = min(3, max(0, int((rem_su - 1.25) / 0.25)))
+                p_keys = sorted(k for k in allowed_keys if k.startswith(("params.", "controls.")))
+                coarse, dgrad = toolbox.run_coarse(
+                    local_state,
+                    probe_keys=p_keys,
+                    max_probes=max_p,
+                )
+                sim_latency += coarse.wall_time_s
+                last_coarse_grad = dgrad
+                last_coarse_hash = coarse.state_hash
+                tool_out = {
+                    "state_hash": coarse.state_hash,
+                    "directional_gradients": dgrad,
+                }
+            elif tc.name == "run_forward":
+                if rem_su < 2.0:
+                    tool_out = {"skipped": "reserved_for_merge_gate"}
+                    thread_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name="run_forward",
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(tool_out, sort_keys=True),
+                        )
+                    )
+                    break
+                fwd = toolbox.run_forward(local_state)
+                sim_latency += fwd.wall_time_s
+                last_fwd = forward_to_compact_dict(fwd)
+                tool_out = {"latest_forward": last_fwd}
+            else:
+                tool_out = {"ok": True}
+
+            thread_messages.append(
+                ChatMessage(
+                    role="tool",
+                    name=tc.name,
+                    tool_call_id=tc.call_id,
+                    content=json.dumps(tool_out, sort_keys=True),
+                )
+            )
+    except BudgetExhaustedError:
+        exhausted = True
+
+    snap_after = branch_ledger.snapshot()
+    return BranchProposalResult(
+        branch_id=branch.branch_id,
+        agent_id=agent_id,
+        patch=proposed_patch,
+        cand_hash=cand_hash,
+        usd_spent=max(0.0, snap_after.spent_usd - snap_before.spent_usd),
+        exploration_su_spent=max(
+            0.0, snap_after.spent_solver_units - snap_before.spent_solver_units
+        ),
+        simulated_latency_s=sim_latency,
+        exhausted=exhausted,
+    )
+
+
+def commit_branch_proposals_deterministically(
+    *,
+    env: EngineeringEnv,
+    store: TypedStateStore,
+    audit_path: Path | None,
+    proposals: Sequence[tuple[BranchProposalResult, BudgetLedger]],
+    allow_dirty_merge: bool = False,
+    known_metrics: dict[str, dict[str, float]] | None = None,
+) -> tuple[dict[str, tuple[bool, dict[str, Any] | None, float, float]], bool]:
+    """Submit proposed patches deterministically in branch order through scoped MergeGates.
+    Returns per-branch (accepted, feedback, gate_su_spent, rel_gain) plus any_exhausted flag.
+    """
+    _ = allow_dirty_merge
+    outcomes: dict[str, tuple[bool, dict[str, Any] | None, float, float]] = {}
+    any_exhausted = False
+    clean_hashes: set[str] = set()
+    head_eval_cache: dict[str, Any] = {}
+    metrics_by_hash = known_metrics if known_metrics is not None else {}
+
+    for prop, b_ledger in proposals:
+        if prop.patch is None:
+            outcomes[prop.branch_id] = (True, None, 0.0, 0.0)
+            continue
+        gate = MergeGate(env, b_ledger, audit_path=audit_path)
+        gate._clean_state_hashes.update(clean_hashes)
+        gate._head_eval_cache.update(head_eval_cache)
+
+        captured_decision: dict[str, float] = {}
+
+        def _gate_wrapper(
+            cand: ModelState,
+            patch: StatePatch,
+            base: ModelState,
+            head: ModelState,
+            is_auto: bool,
+            *,
+            _g: MergeGate = gate,
+            _cap: dict[str, float] = captured_decision,
+        ) -> Any:
+            dec = _g.verify(cand, patch, base, head, is_auto)
+            _cap.update(dec.verified_metrics)
+            return dec
+
+        su_before = b_ledger.snapshot().spent_solver_units
+        prev_head_hash = store.head_state().state_hash()
+        outcome = store.commit(prop.patch, gate_fn=_gate_wrapper)
+        gate_su = max(0.0, b_ledger.snapshot().spent_solver_units - su_before)
+
+        clean_hashes.update(gate._clean_state_hashes)
+        head_eval_cache.update(gate._head_eval_cache)
+
+        if outcome.status == "COMMITTED":
+            rel_gain = 0.05
+            if outcome.commit is not None:
+                c_hash = outcome.commit.state_hash
+                if captured_decision:
+                    metrics_by_hash[c_hash] = dict(captured_decision)
+                prev_m = metrics_by_hash.get(prev_head_hash)
+                curr_m = metrics_by_hash.get(c_hash)
+                if prev_m is not None and curr_m is not None:
+                    old_j = float(prev_m.get("scalar_objective", 0.0))
+                    new_j = float(curr_m.get("scalar_objective", old_j))
+                    rel_gain = (new_j - old_j) / max(abs(old_j), 1.0)
+            outcomes[prop.branch_id] = (True, None, gate_su, rel_gain)
+        else:
+            fb = _compact_feedback(outcome)
+            if (
+                outcome.gate_rejection is not None
+                and any(
+                    r.get("code") == "BUDGET_EXHAUSTED"
+                    for r in outcome.gate_rejection.get("rejections", [])
+                )
+            ):
+                any_exhausted = True
+            outcomes[prop.branch_id] = (False, fb, gate_su, 0.0)
+
+    return outcomes, any_exhausted
+
+
+class MASTypedGateArm(ArmRunner):
+    """Arm C: 4 parallel typed-diff workers + MVCC TypedStateStore + billed MergeGate."""
+
+    def run(
+        self,
+        env: EngineeringEnv,
+        llm: LLMClient,
+        ledger: BudgetLedger,
+        config: ArmConfig,
+    ) -> ArmRunResult:
+        t0 = time.perf_counter()
+        sim_wall_time_s = 0.0
+        commits_path = (config.run_dir / "commits.jsonl") if config.run_dir is not None else None
+        audit_path = (config.run_dir / "gate_audit.jsonl") if config.run_dir is not None else None
+
+        store = TypedStateStore(
+            env.initial_state(),
+            commits_path=commits_path,
+            allow_disjoint_auto_merge=True,
+        )
+        branches = env.branches()
+        thread_histories: dict[str, list[ChatMessage]] = {b.branch_id: [] for b in branches}
+        feedback_by_branch: dict[str, dict[str, Any] | None] = {b.branch_id: None for b in branches}
+        max_rounds = max(1, config.max_steps // 4)
+        status = "COMPLETED"
+
+        for round_idx in range(max_rounds):
+            rem = ledger.snapshot()
+            n_w = max(1, len(branches))
+            tranche_frac = 1.0 if rem.remaining_solver_units <= 8.0 else 0.45
+            sub_cap = BudgetCap(
+                max_usd=max(0.0, (rem.remaining_usd * tranche_frac) / n_w),
+                max_solver_units=max(0.0, (rem.remaining_solver_units * tranche_frac) / n_w),
+            )
+            if sub_cap.max_usd < 0.002 or sub_cap.max_solver_units < 1.0:
+                # Give tight remainder on final round if >= 1.0 SU across at least 1 branch
+                if rem.remaining_usd >= 0.002 and rem.remaining_solver_units >= 1.0:
+                    sub_cap = BudgetCap(
+                        max_usd=rem.remaining_usd / n_w,
+                        max_solver_units=rem.remaining_solver_units / n_w,
+                    )
+                else:
+                    status = "BUDGET_EXHAUSTED"
+                    break
+
+            head_rec = store.head()
+            head_state = store.head_state()
+            branch_ledgers = {b.branch_id: ledger.scoped(sub_cap) for b in branches}
+
+            with ThreadPoolExecutor(max_workers=n_w) as pool:
+                futures = [
+                    pool.submit(
+                        run_typed_worker_branch,
+                        env=env,
+                        llm=llm,
+                        branch_ledger=branch_ledgers[b.branch_id],
+                        branch=b,
+                        base_commit=head_rec.commit_id,
+                        base_state=head_state,
+                        round_idx=round_idx,
+                        config=config,
+                        thread_messages=thread_histories[b.branch_id],
+                        allow_adjoint_tool=env.exact_adjoint_enabled,
+                        injected_grad=None,
+                        feedback=feedback_by_branch[b.branch_id],
+                    )
+                    for b in branches
+                ]
+                proposals = [fut.result() for fut in futures]
+
+            if proposals:
+                sim_wall_time_s += max(p.simulated_latency_s for p in proposals)
+
+            if any(p.exhausted for p in proposals):
+                status = "BUDGET_EXHAUSTED"
+
+            paired = [(p, branch_ledgers[p.branch_id]) for p in proposals]
+            commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(
+                env=env,
+                store=store,
+                audit_path=audit_path,
+                proposals=paired,
+            )
+            for bid, (_acc, fb, _su, _gain) in commit_outcomes.items():
+                feedback_by_branch[bid] = fb
+
+            if gate_exhausted or status == "BUDGET_EXHAUSTED":
+                status = "BUDGET_EXHAUSTED"
+                break
+
+        final_state = store.head_state()
+        oracle_score = env.score_final_oracle(final_state)
+        corrupted_commits = 0
+        for rec in store.history("main")[1:]:
+            st = store.get_state(rec.commit_id)
+            if not env.score_final_oracle(st).invariants_passed:
+                corrupted_commits += 1
+
+        wall_time_s = time.perf_counter() - t0
+        coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
+        prov_path = persist_arm_artifacts(env, ledger, config)
+        return ArmRunResult(
+            arm_name=ArmName.MAS_TYPED_GATE,
+            track=env.name,
+            seed=env.seed,
+            budget_tier=config.budget_tier,
+            execution_mode=config.execution_mode,
+            model_id=config.model_id,
+            status="BUDGET_EXHAUSTED" if status == "BUDGET_EXHAUSTED" else "COMPLETED",
+            final_state=final_state,
+            final_state_hash=final_state.state_hash(),
+            oracle_score=oracle_score,
+            budget_snapshot=ledger.snapshot(),
+            wall_time_s=wall_time_s,
+            simulated_wall_time_s=sim_wall_time_s,
+            coordination_token_share=coord_share,
+            cached_input_token_share=cached_share,
+            invariant_violations=0 if oracle_score.invariants_passed else 1,
+            corrupted_commits=corrupted_commits,
+            branch_solver_units=branch_su,
+            initial_branch_sensitivities={},
+            env_call_counts=env.call_counts,
+            llm_dispatch_count=llm.dispatch_count,
+            provenance_path=prov_path,
+        )
