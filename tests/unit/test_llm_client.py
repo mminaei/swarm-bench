@@ -17,6 +17,7 @@ from swarmbench.llm import (
     LLMRequest,
     MockLLMClient,
     ProviderCallError,
+    ToolCall,
     ToolSchema,
     serialize_request_prefix_tokens,
 )
@@ -420,3 +421,127 @@ def test_mock_policy_invokes_sensitivity_tools_without_harness_injection() -> No
     )
     resp_coarse = client_coarse.complete(req_coarse, _ledger())
     assert [tc.name for tc in resp_coarse.tool_calls] == ["run_coarse"]
+
+
+def test_live_provider_multiturn_tool_calls_and_anthropic_cache_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pricing = _pricing()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai-dummy")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-dummy")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-dummy")
+    seen_payloads: dict[str, dict[str, object]] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        seen_payloads[host] = json.loads(request.content.decode("utf-8"))
+        if host == "api.openai.com":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c-1",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "tc1",
+                                        "type": "function",
+                                        "function": {"name": "read_state", "arguments": ""},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                },
+            )
+        if host == "api.anthropic.com":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "m-1",
+                    "content": [{"type": "text", "text": "Done"}],
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_read_input_tokens": 50,
+                        "output_tokens": 5,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "responseId": "g-1",
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                    "name": "read_state",
+                                    "id": "fc-99",
+                                    "args": {},
+                                },
+                                    "thoughtSignature": "sig-xyz",
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 120,
+                    "cachedContentTokenCount": None,
+                    "candidatesTokenCount": 8,
+                    "thoughtsTokenCount": None,
+                },
+            },
+        )
+
+    client = LiveLLMClient(
+        pricing=pricing,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    tc_hist = ToolCall(
+        call_id="fc-1",
+        name="run_forward",
+        arguments={},
+        thought_signature="sig-prev",
+    )
+    msgs = (
+        ChatMessage(role="user", content="Start."),
+        ChatMessage(role="assistant", content="", tool_calls=(tc_hist,)),
+        ChatMessage(role="tool", name="run_forward", tool_call_id="fc-1", content='{"j": 10.0}'),
+    )
+    tool_s = ToolSchema("read_state", "Read state.", {"type": "object", "properties": {}})
+
+    for model_id in ("gpt-4.1-2025-04-14", "claude-sonnet-4-20250514", "gemini-3.8-flash"):
+        req = LLMRequest(
+            model_id=model_id,
+            temperature=0.0,
+            system_prompt="Sys",
+            tool_schemas=(tool_s,),
+            messages=msgs,
+            max_output_tokens=256,
+            max_thinking_tokens=128,
+        )
+        resp = client.complete(req, _ledger(max_usd=5.0))
+        if model_id == "gemini-3.8-flash":
+            assert resp.tool_calls[0].call_id == "fc-99"
+            assert resp.tool_calls[0].thought_signature == "sig-xyz"
+
+    # Verify OpenAI assistant tool_calls formatting
+    oai_msgs = seen_payloads["api.openai.com"]["messages"]
+    assert oai_msgs[2]["tool_calls"][0]["function"]["name"] == "run_forward"  # type: ignore[index]
+
+    # Verify Anthropic ephemeral cache_control & thinking guard (< 1024 omitted cleanly)
+    ant = seen_payloads["api.anthropic.com"]
+    assert ant["system"][0]["cache_control"] == {"type": "ephemeral"}  # type: ignore[index]
+    assert "thinking" not in ant
+
+    # Verify Gemini thoughtSignature echoed + maxOutputTokens sums output+thinking
+    gem = seen_payloads["generativelanguage.googleapis.com"]
+    assert gem["generationConfig"]["maxOutputTokens"] == 384  # type: ignore[index]
+    assert gem["contents"][1]["parts"][0]["thoughtSignature"] == "sig-prev"  # type: ignore[index]

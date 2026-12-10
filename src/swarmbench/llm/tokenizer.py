@@ -32,13 +32,19 @@ def _serialize_tool_schemas(tool_schemas: tuple[ToolSchema, ...]) -> str:
 
 
 def _serialize_message(msg: ChatMessage) -> str:
+    payload: dict[str, Any] = {
+        "role": msg.role,
+        "name": msg.name or "",
+        "tool_call_id": msg.tool_call_id or "",
+        "content": msg.content,
+    }
+    if msg.tool_calls:
+        payload["tool_calls"] = [
+            {"call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments}
+            for tc in msg.tool_calls
+        ]
     return json.dumps(
-        {
-            "role": msg.role,
-            "name": msg.name or "",
-            "tool_call_id": msg.tool_call_id or "",
-            "content": msg.content,
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,

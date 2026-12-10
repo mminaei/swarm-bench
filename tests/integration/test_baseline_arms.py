@@ -158,3 +158,44 @@ def test_tiny_budget_terminates_both_arms_cleanly_with_zero_overdraft() -> None:
         assert snap.spent_usd <= 0.015
         assert snap.spent_solver_units <= 3.0
         assert not snap.overdraft_detected
+
+
+def test_updates_dict_to_patch_ops_handles_live_llm_payload_formats() -> None:
+    from swarmbench.arms.mas_prose import _parse_judge_approval
+    from swarmbench.arms.tools import updates_dict_to_patch_ops
+
+    env = NetFlowEnv(seed=101)
+    s = env.initial_state()
+
+    # Quoted flat keys
+    ops_quoted = updates_dict_to_patch_ops(s, {'"controls.pump_0"': 0.5, '"params.g_00"': 1.25})
+    assert {op.qualified_key() for op in ops_quoted} == {"controls.pump_0", "params.g_00"}
+
+    # Nested section dicts + numeric coercion on string discrete key unit_scale_s2
+    ops_nested = updates_dict_to_patch_ops(
+        s,
+        {
+            "controls": {"pump_1": 0.4},
+            "discrete": {
+                "unit_scale_s2": 1.0,
+                "check_valve_s1": 1.0,
+                "legacy_alias_lock_s0": "false",
+            },
+        },
+    )
+    by_k = {op.qualified_key(): op.value for op in ops_nested}
+    assert by_k["controls.pump_1"] == 0.4
+    assert by_k["discrete.unit_scale_s2"] == "1.0"
+    assert isinstance(by_k["discrete.unit_scale_s2"], str)
+    assert by_k["discrete.check_valve_s1"] == 1
+    assert by_k["discrete.legacy_alias_lock_s0"] is False
+
+    # JSON string updates
+    ops_str = updates_dict_to_patch_ops(s, '{"params": {"g_01": 1.5}}')
+    assert len(ops_str) == 1 and ops_str[0].qualified_key() == "params.g_01"
+
+    # Markdown-fenced JSON verdict parsing
+    fenced = 'Sure! Here is my verdict:\n```json\n{"approved": true, "rationale": "clean"}\n```'
+    assert _parse_judge_approval(fenced) is True
+    fenced_no = '```json\n{"approved": false, "rationale": "bad"}\n```'
+    assert _parse_judge_approval(fenced_no) is False

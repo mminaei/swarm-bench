@@ -188,6 +188,7 @@ class MockLLMClient(LLMClient):
         trace_path: Path | None = None,
     ) -> None:
         super().__init__(trace_path=trace_path)
+        self._client_kind = "mock"
         self._seed = seed
         self._pricing = pricing
         self._capability = capability if capability is not None else MockAgentCapability()

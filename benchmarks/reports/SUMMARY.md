@@ -8,9 +8,9 @@
 |---|---|---|---|---|---|---|
 | GATE-S1 | [MOCK_MECHANICS] Gate S1 — Budget & Replay Integrity | `MOCK_MECHANICS` | `PASS` | `PASS` | runs=14, max_pricing_err=0.00e+00 | [gate-s1.md](gate-s1.md) |
 | GATE-S2 | [MOCK_MECHANICS] Gate S2 — State Safety & Anti-Corruption | `MOCK_MECHANICS` | `PASS` | `PASS` | TypedGate=0/20, Guided=0/20, Prose=20/20 | [gate-s2.md](gate-s2.md) |
-| GATE-S3 | [MOCK_MECHANICS] Gate S3 — Coordination Efficiency & Scheduler Targeting | `MOCK_MECHANICS` | `FAIL` | `FAIL (scheduler_top_half_solver_share)` | coord_reduction=94.9%, top_half_su=55.0% | [gate-s3.md](gate-s3.md) |
+| GATE-S3 | [MOCK_MECHANICS] Gate S3 — Coordination Efficiency & Scheduler Targeting | `MOCK_MECHANICS` | `FAIL` | `FAIL (scheduler_top_half_solver_share)` | coord_reduction=93.5%, top_half_su=60.7% | [gate-s3.md](gate-s3.md) |
 | GATE-S4 | [MOCK_MECHANICS] Gate S4 — Matched-Budget Head-to-Head | `MOCK_MECHANICS` | `FAIL` | `FAIL (SAS_WINS)` | guided_beats_sas_medium:0.0 | [gate-s4.md](gate-s4.md) |
-| GATE-S5 | [MOCK_MECHANICS] Gate S5 — Tier-2 Black-Box Generalization | `MOCK_MECHANICS` | `FAIL` | `FAIL (SAS_WINS)` | guided_t2_beats_sas_medium_high:-6.2578 | [gate-s5.md](gate-s5.md) |
+| GATE-S5 | [MOCK_MECHANICS] Gate S5 — Tier-2 Black-Box Generalization | `MOCK_MECHANICS` | `FAIL` | `FAIL (SAS_WINS)` | guided_t2_beats_sas_medium_high:-6.2867 | [gate-s5.md](gate-s5.md) |
 
 ## Charts
 
@@ -39,7 +39,7 @@
 | Execution Mode | `MOCK_MECHANICS` |
 | Model ID(s) | `mock-frontier-v1` |
 | Real API Spend (USD) | `0.0` |
-| Git Commit | `511ddd54183c71ddd7fda845aa1c762622ae3b9b` |
-| Pricing SHA-256 | `4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc` |
+| Git Commit | `595407afe662ff00a6eff409642b13038acf7ac5` |
+| Pricing SHA-256 | `c979ffc621bfda8c4f90f929d99fa62d661125bb6fb50cbc3017782573e55ade` |
 | Track 2 (`netflow`) Seeds | `[101, 102, 103, 104, 105]` |
 | Track 1 (`ressim`) Seeds | `[201, 202, 203, 204, 205]` |

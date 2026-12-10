@@ -43,8 +43,9 @@ _JUDGE_SYS_PROMPT = (
 
 _WORKER_SYS_PROMPT = (
     "You are a subsystem specialist responsible for your assigned parameter/control branch. "
-    "Inspect your slice, fix discrete anomalies in your branch, run sensitivity tools, "
-    "apply edits, and summarize findings concisely."
+    "Inspect your slice, fix discrete anomalies in your branch, satisfy conservation (< 1e-4), "
+    "and maximize scalar_objective J = operating_objective - w_cal * calibration_misfit "
+    "(positive gradients indicate ascent direction). Summarize findings concisely."
 )
 
 
@@ -60,13 +61,21 @@ class _WorkerProposal:
 
 
 def _parse_judge_approval(content: str) -> bool:
-    try:
-        obj = json.loads(content)
-        if isinstance(obj, dict) and "approved" in obj:
-            return bool(obj["approved"])
-    except ValueError:
-        pass
-    return '"approved": true' in content.lower() or '"approved":true' in content.lower()
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(content):
+        brace = content.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(content, brace)
+            if isinstance(obj, dict) and "approved" in obj:
+                return bool(obj["approved"])
+            idx = end
+        except ValueError:
+            idx = brace + 1
+    low = content.lower()
+    return '"approved": true' in low or '"approved":true' in low
 
 
 class MASProseArm(ArmRunner):
@@ -105,37 +114,39 @@ class MASProseArm(ArmRunner):
         worker_sim_latency = 0.0
         exhausted = False
         handoff_parts: list[str] = []
+        round_messages: list[ChatMessage] = []
 
         brief_tokens = len(tokenize_deterministic(prose_brief))
         try:
             for _substep in range(3):
-                payload = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
-                payload["handoff_brief"] = prose_brief
-                if last_fwd is not None:
-                    payload["latest_forward"] = last_fwd
-                if last_adj is not None:
-                    payload["latest_adjoint"] = last_adj
-                if last_coarse_grad is not None and last_coarse_hash is not None:
-                    payload["directional_gradients"] = last_coarse_grad
-                    payload["state_hash"] = last_coarse_hash
+                if _substep == 0:
+                    payload = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
+                    payload["handoff_brief"] = prose_brief
+                    if last_fwd is not None:
+                        payload["latest_forward"] = last_fwd
+                    if last_adj is not None:
+                        payload["latest_adjoint"] = last_adj
+                    if last_coarse_grad is not None and last_coarse_hash is not None:
+                        payload["directional_gradients"] = last_coarse_grad
+                        payload["state_hash"] = last_coarse_hash
+                    round_messages.append(
+                        ChatMessage(role="user", content=json.dumps(payload, sort_keys=True))
+                    )
 
-                # Rewritten fresh context per round/substep (lower KV-cache reuse than SAS)
+                # Fresh round context (lower cross-round KV-cache reuse than continuous SAS)
                 sys_p = f"{_WORKER_SYS_PROMPT}\nRound={round_idx} Branch={branch.branch_id}"
-                user_msg = ChatMessage(
-                    role="user", content=json.dumps(payload, sort_keys=True)
-                )
                 req = LLMRequest(
                     model_id=config.model_id,
                     temperature=config.temperature,
                     system_prompt=sys_p,
                     tool_schemas=tool_schemas,
-                    messages=(user_msg,),
+                    messages=tuple(round_messages),
                     max_output_tokens=min(512, config.max_output_tokens),
                     max_thinking_tokens=min(256, config.max_thinking_tokens),
                     agent_id=agent_id,
                     branch_id=branch.branch_id,
                     role="worker",
-                    thread_id=f"prose-{branch.branch_id}-r{round_idx}-s{_substep}",
+                    thread_id=f"prose-{branch.branch_id}-r{round_idx}",
                     is_coordination=False,
                 )
                 # Symmetric handoff coordination token charge on worker turn
@@ -148,15 +159,29 @@ class MASProseArm(ArmRunner):
                 worker_sim_latency += resp.simulated_latency_s
                 if resp.content:
                     handoff_parts.append(resp.content)
+                round_messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=resp.content,
+                        tool_calls=resp.tool_calls,
+                    )
+                )
 
                 if not resp.tool_calls:
                     break
+                finished = False
                 for tc in resp.tool_calls:
-                    if tc.name == "run_adjoint":
+                    tool_out: dict[str, Any]
+                    if tc.name == "read_state":
+                        tool_out = toolbox.read_state_payload(
+                            local_state, allowed_keys=allowed_keys
+                        )
+                    elif tc.name == "run_adjoint":
                         adj = toolbox.run_adjoint(local_state)
                         worker_sim_latency += adj.wall_time_s
                         last_fwd = forward_to_compact_dict(adj.forward)
                         last_adj = adjoint_to_compact_dict(adj)
+                        tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
                     elif tc.name == "run_coarse":
                         p_keys = sorted(
                             [k for k in allowed_keys if k.startswith(("params.", "controls."))]
@@ -167,17 +192,42 @@ class MASProseArm(ArmRunner):
                         worker_sim_latency += coarse.wall_time_s
                         last_coarse_grad = dgrad
                         last_coarse_hash = coarse.state_hash
+                        tool_out = {
+                            "state_hash": coarse.state_hash,
+                            "directional_gradients": dgrad,
+                        }
                     elif tc.name == "run_forward":
                         fwd = toolbox.run_forward(local_state)
                         worker_sim_latency += fwd.wall_time_s
                         last_fwd = forward_to_compact_dict(fwd)
+                        tool_out = {"latest_forward": last_fwd}
                     elif tc.name == "apply_edit":
                         upd = tc.arguments.get("updates")
-                        if isinstance(upd, dict):
-                            local_state, ops = toolbox.apply_edit(
-                                local_state, upd, allowed_keys=allowed_keys
-                            )
-                            collected_ops.extend(ops)
+                        upd_arg = upd if isinstance(upd, (dict, str)) else {}
+                        local_state, ops = toolbox.apply_edit(
+                            local_state, upd_arg, allowed_keys=allowed_keys
+                        )
+                        collected_ops.extend(ops)
+                        tool_out = {
+                            "applied_ops": len(ops),
+                            **toolbox.read_state_payload(local_state, allowed_keys=allowed_keys),
+                        }
+                    elif tc.name == "finish":
+                        finished = True
+                        tool_out = {"finished": True}
+                    else:
+                        tool_out = {"ok": True}
+
+                    round_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name=tc.name,
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(tool_out, sort_keys=True),
+                        )
+                    )
+                if finished:
+                    break
         except BudgetExhaustedError:
             exhausted = True
 

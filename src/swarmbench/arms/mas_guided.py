@@ -44,11 +44,19 @@ class MASGuidedArm(ArmRunner):
         sensitivity_tier: SensitivityTier = SensitivityTier.TIER_1_ADJOINT,
         tier2_method: Tier2Method = Tier2Method.COARSE_FD,
         scheduler_config: SchedulerConfig | None = None,
-        recompute_interval: int = 2,
+        recompute_interval: int = 3,
     ) -> None:
         self._sensitivity_tier = sensitivity_tier
         self._tier2_method = tier2_method
-        self._scheduler_config = scheduler_config
+        self._scheduler_config = (
+            scheduler_config
+            if scheduler_config is not None
+            else SchedulerConfig(
+                sharpening_beta=2.5,
+                min_branch_usd_grant=0.015,
+                plateau_rel_gain_tol=0.002,
+            )
+        )
         self._recompute_interval = max(1, recompute_interval)
 
     def run(
@@ -189,7 +197,16 @@ class MASGuidedArm(ArmRunner):
 
                 ordered_proposals = sorted(
                     proposals,
-                    key=lambda p: (-grant_by_bid[p.branch_id].priority_score, p.branch_id),
+                    key=lambda p: (
+                        0
+                        if (
+                            p.patch is not None
+                            and any(op.op.value == "set_discrete" for op in p.patch.ops)
+                        )
+                        else 1,
+                        -grant_by_bid[p.branch_id].priority_score,
+                        p.branch_id,
+                    ),
                 )
                 paired = [(p, branch_ledgers[p.branch_id]) for p in ordered_proposals]
                 commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(

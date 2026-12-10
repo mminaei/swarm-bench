@@ -34,6 +34,25 @@ def build_default_http_client() -> httpx.Client:
 def _format_openai_messages(request: LLMRequest) -> list[dict[str, Any]]:
     msgs: list[dict[str, Any]] = [{"role": "system", "content": request.system_prompt}]
     for m in request.messages:
+        if m.role == "assistant" and m.tool_calls:
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": m.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, sort_keys=True),
+                            },
+                        }
+                        for tc in m.tool_calls
+                    ],
+                }
+            )
+            continue
         entry: dict[str, Any] = {"role": m.role, "content": m.content}
         if m.name:
             entry["name"] = m.name
@@ -47,28 +66,85 @@ def _format_anthropic_messages(request: LLMRequest) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for m in request.messages:
         if m.role == "tool":
-            out.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.tool_call_id or "",
-                            "content": m.content,
-                        }
-                    ],
-                }
-            )
+            blk: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": m.tool_call_id or "",
+                "content": m.content,
+            }
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(blk)
+            else:
+                out.append({"role": "user", "content": [blk]})
+        elif m.role == "assistant" and m.tool_calls:
+            blocks: list[dict[str, Any]] = []
+            if m.content:
+                blocks.append({"type": "text", "text": m.content})
+            for tc in m.tool_calls:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc.call_id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }
+                )
+            out.append({"role": "assistant", "content": blocks})
         else:
             out.append({"role": m.role, "content": m.content})
+
+    # Place an ephemeral cache breakpoint on the penultimate turn when conversation grows
+    # so Anthropic prefix KV caching activates fairly alongside OpenAI and Gemini.
+    if len(out) >= 3:
+        prev = out[-2]
+        content = prev["content"]
+        if isinstance(content, str):
+            prev["content"] = [
+                {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+            ]
+        elif isinstance(content, list) and content:
+            last_blk = dict(content[-1])
+            last_blk["cache_control"] = {"type": "ephemeral"}
+            content[-1] = last_blk
     return out
 
 
 def _format_gemini_contents(messages: tuple[ChatMessage, ...]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for m in messages:
-        role = "model" if m.role == "assistant" else "user"
-        out.append({"role": role, "parts": [{"text": m.content}]})
+        if m.role == "tool":
+            part: dict[str, Any] = {
+                "functionResponse": {
+                    "name": m.name or "tool",
+                    "response": {"output": m.content},
+                }
+            }
+            if out and out[-1]["role"] == "user" and any(
+                "functionResponse" in p for p in out[-1]["parts"]
+            ):
+                out[-1]["parts"].append(part)
+            else:
+                out.append({"role": "user", "parts": [part]})
+        elif m.role == "assistant" and m.tool_calls:
+            parts: list[dict[str, Any]] = []
+            if m.content:
+                parts.append({"text": m.content})
+            for tc in m.tool_calls:
+                fc_part: dict[str, Any] = {
+                    "functionCall": {
+                        "name": tc.name,
+                        "args": tc.arguments,
+                    }
+                }
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                parts.append(fc_part)
+            out.append({"role": "model", "parts": parts})
+        else:
+            role = "model" if m.role == "assistant" else "user"
+            if out and out[-1]["role"] == role:
+                out[-1]["parts"].append({"text": m.content})
+            else:
+                out.append({"role": role, "parts": [{"text": m.content}]})
     return out
 
 
@@ -83,6 +159,7 @@ class LiveLLMClient(LLMClient):
         http_client: httpx.Client | None = None,
     ) -> None:
         super().__init__(trace_path=trace_path)
+        self._client_kind = "live"
         self._pricing = pricing
         self._verify_tls = True
         self._http = http_client if http_client is not None else build_default_http_client()
@@ -139,17 +216,24 @@ class LiveLLMClient(LLMClient):
             payload = {
                 "model": request.model_id,
                 "temperature": request.temperature,
-                "system": request.system_prompt,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": request.system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
                 "messages": _format_anthropic_messages(request),
                 "max_tokens": request.max_output_tokens + request.max_thinking_tokens,
             }
-            if request.max_thinking_tokens > 0:
+            if request.max_thinking_tokens >= 1024:
                 payload["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": request.max_thinking_tokens,
                 }
+                payload["temperature"] = 1.0
             if request.tool_schemas:
-                payload["tools"] = [
+                tools_payload = [
                     {
                         "name": t.name,
                         "description": t.description,
@@ -157,6 +241,8 @@ class LiveLLMClient(LLMClient):
                     }
                     for t in request.tool_schemas
                 ]
+                tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
+                payload["tools"] = tools_payload
             return url, headers, payload
 
         if provider == "gemini":
@@ -167,7 +253,7 @@ class LiveLLMClient(LLMClient):
             }
             gen_cfg: dict[str, Any] = {
                 "temperature": request.temperature,
-                "maxOutputTokens": request.max_output_tokens,
+                "maxOutputTokens": request.max_output_tokens + request.max_thinking_tokens,
             }
             if request.max_thinking_tokens > 0:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": request.max_thinking_tokens}
@@ -183,7 +269,7 @@ class LiveLLMClient(LLMClient):
                             {
                                 "name": t.name,
                                 "description": t.description,
-                                "parameters": t.parameters_json_schema,
+                                "parametersJsonSchema": t.parameters_json_schema,
                             }
                             for t in request.tool_schemas
                         ]
@@ -205,8 +291,13 @@ class LiveLLMClient(LLMClient):
         tool_calls: list[ToolCall] = []
         for tc in msg.get("tool_calls") or ():
             fn = tc.get("function") or {}
-            args_raw = fn.get("arguments", "{}")
-            args = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
+            args_raw = fn.get("arguments")
+            if isinstance(args_raw, str):
+                args = json.loads(args_raw.strip() or "{}")
+            elif isinstance(args_raw, dict):
+                args = dict(args_raw)
+            else:
+                args = {}
             tool_calls.append(
                 ToolCall(
                     call_id=str(tc.get("id") or uuid.uuid4().hex),
@@ -215,12 +306,12 @@ class LiveLLMClient(LLMClient):
                 )
             )
         usage_raw = raw.get("usage") or {}
-        prompt_tok = int(usage_raw.get("prompt_tokens", 0))
-        cached = int((usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        prompt_tok = int(usage_raw.get("prompt_tokens") or 0)
+        cached = int((usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         uncached = max(0, prompt_tok - cached)
-        comp_tok = int(usage_raw.get("completion_tokens", 0))
+        comp_tok = int(usage_raw.get("completion_tokens") or 0)
         comp_details = usage_raw.get("completion_tokens_details") or {}
-        thinking = int(comp_details.get("reasoning_tokens", 0))
+        thinking = int(comp_details.get("reasoning_tokens") or 0)
         output = max(0, comp_tok - thinking)
         usage = TokenUsage(
             input_tokens_uncached=uncached,
@@ -264,12 +355,12 @@ class LiveLLMClient(LLMClient):
                 )
         thinking_text = "\n".join(thinking_parts)
         usage_raw = raw.get("usage") or {}
-        uncached = int(usage_raw.get("input_tokens", 0)) + int(
-            usage_raw.get("cache_creation_input_tokens", 0)
+        uncached = int(usage_raw.get("input_tokens") or 0) + int(
+            usage_raw.get("cache_creation_input_tokens") or 0
         )
-        cached = int(usage_raw.get("cache_read_input_tokens", 0))
-        out_raw = int(usage_raw.get("output_tokens", 0))
-        if "thinking_tokens" in usage_raw:
+        cached = int(usage_raw.get("cache_read_input_tokens") or 0)
+        out_raw = int(usage_raw.get("output_tokens") or 0)
+        if usage_raw.get("thinking_tokens") is not None:
             thinking = int(usage_raw["thinking_tokens"])
             output = max(0, out_raw - thinking) if out_raw >= thinking else out_raw
         elif thinking_text:
@@ -315,19 +406,21 @@ class LiveLLMClient(LLMClient):
                     text_parts.append(str(p["text"]))
             if "functionCall" in p:
                 fc = p["functionCall"]
+                sig = p.get("thoughtSignature")
                 tool_calls.append(
                     ToolCall(
-                        call_id=f"gemini-{uuid.uuid4().hex[:12]}",
+                        call_id=str(fc.get("id") or f"gemini-{uuid.uuid4().hex[:12]}"),
                         name=str(fc["name"]),
                         arguments=dict(fc.get("args") or {}),
+                        thought_signature=str(sig) if sig is not None else None,
                     )
                 )
         meta = raw.get("usageMetadata") or {}
-        prompt_cnt = int(meta.get("promptTokenCount", 0))
-        cached = int(meta.get("cachedContentTokenCount", 0))
+        prompt_cnt = int(meta.get("promptTokenCount") or 0)
+        cached = int(meta.get("cachedContentTokenCount") or 0)
         uncached = max(0, prompt_cnt - cached)
-        output = int(meta.get("candidatesTokenCount", 0))
-        thinking = int(meta.get("thoughtsTokenCount", 0))
+        output = int(meta.get("candidatesTokenCount") or 0)
+        thinking = int(meta.get("thoughtsTokenCount") or 0)
         usage = TokenUsage(
             input_tokens_uncached=uncached,
             input_tokens_cached=cached,

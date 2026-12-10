@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from swarmbench.envs.base import (
@@ -22,7 +23,7 @@ _TOOL_READ_STATE = ToolSchema(
     ),
     parameters_json_schema={
         "type": "object",
-        "properties": {"branch_id": {"type": ["string", "null"]}},
+        "properties": {"branch_id": {"type": "string"}},
     },
 )
 
@@ -53,7 +54,7 @@ _TOOL_RUN_COARSE = ToolSchema(
 
 _TOOL_APPLY_EDIT = ToolSchema(
     name="apply_edit",
-    description="Apply typed parameter/control/discrete updates to candidate state.",
+    description="Apply updates using flat qualified keys (e.g. 'params.g_00', 'controls.pump_0').",
     parameters_json_schema={
         "type": "object",
         "required": ["updates"],
@@ -66,9 +67,7 @@ _TOOL_APPLY_EDIT = ToolSchema(
 
 _TOOL_PROPOSE_PATCH = ToolSchema(
     name="propose_patch",
-    description=(
-        "Propose an MVCC StatePatch with optional ReplayEvalOutput claims for MergeGate."
-    ),
+    description="Propose MVCC StatePatch with flat qualified keys and optional claim_metrics.",
     parameters_json_schema={
         "type": "object",
         "required": ["updates"],
@@ -158,25 +157,92 @@ def tool_schemas_for_env(
     return TOOL_SCHEMAS_ALL if env.exact_adjoint_enabled else TOOL_SCHEMAS_NO_ADJOINT
 
 
+def _coerce_discrete_value(existing: Any, val: Any) -> int | str | bool | None:
+    if isinstance(existing, bool):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no"}:
+                return False
+        if isinstance(val, (int, float)):
+            return bool(val)
+        return None
+    if isinstance(existing, str):
+        if isinstance(val, str):
+            return val
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return "1.0" if abs(float(val) - 1.0) < 1e-12 else str(float(val))
+        return None
+    if isinstance(existing, int):
+        if isinstance(val, float) and val.is_integer():
+            return int(val)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            try:
+                f = float(val.strip())
+                return int(f) if f.is_integer() else None
+            except ValueError:
+                return None
+        return None
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, (int, str, bool)):
+        return val
+    return None
+
+
+def _flatten_updates_mapping(updates: dict[str, Any] | str) -> dict[str, Any]:
+    raw_map: dict[str, Any]
+    if isinstance(updates, str):
+        try:
+            loaded = json.loads(updates)
+        except ValueError:
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        raw_map = loaded
+    elif isinstance(updates, dict):
+        raw_map = updates
+    else:
+        return {}
+
+    flat: dict[str, Any] = {}
+    for raw_k, val in sorted(raw_map.items()):
+        clean_k = str(raw_k).strip().strip("\"'")
+        if clean_k in {"params", "controls", "discrete"} and isinstance(val, dict):
+            for sub_k, sub_v in sorted(val.items()):
+                sub_clean = str(sub_k).strip().strip("\"'")
+                flat[f"{clean_k}.{sub_clean}"] = sub_v
+        else:
+            flat[clean_k] = val
+    return flat
+
+
 def updates_dict_to_patch_ops(
     state: ModelState,
-    updates: dict[str, Any],
+    updates: dict[str, Any] | str,
     *,
     allowed_keys: set[str] | None = None,
 ) -> tuple[PatchOp, ...]:
-    """Convert qualified key updates ('params.k', 'controls.k', 'discrete.k') to PatchOps."""
-    ops: list[PatchOp] = []
-    for raw_k, val in sorted(updates.items()):
-        if raw_k.startswith("__"):
+    """Convert qualified, bare, nested, or JSON-string key updates into canonical PatchOps."""
+    flat = _flatten_updates_mapping(updates)
+    ops_by_qk: dict[str, PatchOp] = {}
+    for clean_k, val in sorted(flat.items()):
+        if clean_k.startswith("__"):
             continue
-        if "." in raw_k:
-            section, key = raw_k.split(".", 1)
-        elif raw_k in state.params:
-            section, key = "params", raw_k
-        elif raw_k in state.controls:
-            section, key = "controls", raw_k
-        elif raw_k in state.discrete:
-            section, key = "discrete", raw_k
+        if "." in clean_k:
+            section, key = clean_k.split(".", 1)
+            key = key.strip().strip("\"'")
+        elif clean_k in state.params:
+            section, key = "params", clean_k
+        elif clean_k in state.controls:
+            section, key = "controls", clean_k
+        elif clean_k in state.discrete:
+            section, key = "discrete", clean_k
         else:
             continue
 
@@ -185,22 +251,23 @@ def updates_dict_to_patch_ops(
             continue
 
         if section == "params":
-            if isinstance(val, bool) or not isinstance(val, int | float):
+            if key not in state.params or isinstance(val, bool) or not isinstance(val, int | float):
                 continue
-            ops.append(PatchOp(op=PatchOpKind.SET_PARAM, key=key, value=float(val)))
+            ops_by_qk[qkey] = PatchOp(op=PatchOpKind.SET_PARAM, key=key, value=float(val))
         elif section == "controls":
-            if isinstance(val, bool) or not isinstance(val, int | float):
+            if key not in state.controls or isinstance(val, bool) or not isinstance(
+                val, int | float
+            ):
                 continue
-            ops.append(PatchOp(op=PatchOpKind.SET_CONTROL, key=key, value=float(val)))
+            ops_by_qk[qkey] = PatchOp(op=PatchOpKind.SET_CONTROL, key=key, value=float(val))
         elif section == "discrete":
-            if isinstance(val, float) and val.is_integer():
-                val_clean: int | str | bool = int(val)
-            elif isinstance(val, (int, str, bool)):
-                val_clean = val
-            else:
+            if key not in state.discrete:
                 continue
-            ops.append(PatchOp(op=PatchOpKind.SET_DISCRETE, key=key, value=val_clean))
-    return tuple(ops)
+            val_clean = _coerce_discrete_value(state.discrete.get(key), val)
+            if val_clean is None:
+                continue
+            ops_by_qk[qkey] = PatchOp(op=PatchOpKind.SET_DISCRETE, key=key, value=val_clean)
+    return tuple(ops_by_qk.values())
 
 
 def forward_to_compact_dict(fwd: ForwardResult) -> dict[str, Any]:
@@ -362,7 +429,7 @@ class EnvToolBox:
     def apply_edit(
         self,
         state: ModelState,
-        updates: dict[str, Any],
+        updates: dict[str, Any] | str,
         *,
         allowed_keys: set[str] | None = None,
     ) -> tuple[ModelState, tuple[PatchOp, ...]]:

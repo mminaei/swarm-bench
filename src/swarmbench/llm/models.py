@@ -7,14 +7,6 @@ from swarmbench.ledger.models import TokenUsage
 
 
 @dataclass(frozen=True, slots=True)
-class ChatMessage:
-    role: Literal["user", "assistant", "tool"]
-    content: str
-    tool_call_id: str | None = None
-    name: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class ToolSchema:
     name: str
     description: str
@@ -26,6 +18,16 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    role: Literal["user", "assistant", "tool"]
+    content: str
+    tool_call_id: str | None = None
+    name: str | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

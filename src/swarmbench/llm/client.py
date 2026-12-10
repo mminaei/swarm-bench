@@ -38,6 +38,20 @@ def request_canonical_hash(request: LLMRequest) -> str:
                 "name": m.name,
                 "tool_call_id": m.tool_call_id,
                 "content": m.content,
+                **(
+                    {
+                        "tool_calls": [
+                            {
+                                "call_id": tc.call_id,
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
+                            for tc in m.tool_calls
+                        ]
+                    }
+                    if m.tool_calls
+                    else {}
+                ),
             }
             for m in request.messages
         ],
@@ -58,6 +72,7 @@ class LLMClient(ABC):
         self._trace_lock = threading.Lock()
         self._trace_seq = 0
         self._dispatch_count: int = 0
+        self._client_kind: str = "base"
 
     @property
     def dispatch_count(self) -> int:
@@ -147,14 +162,19 @@ class LLMClient(ABC):
         raw_request: LLMRequest,
         effective_request: LLMRequest,
         response: LLMResponse,
+        est_max_uncached: int,
+        est_min_cached: int,
     ) -> None:
         if self._trace_path is None:
             return
         record = {
             "seq": self._trace_seq,
+            "client_kind": self._client_kind,
             "call_id": response.call_id,
             "raw_request_hash": request_canonical_hash(raw_request),
             "request_hash": request_canonical_hash(effective_request),
+            "est_max_uncached": est_max_uncached,
+            "est_min_cached": est_min_cached,
             "model_id": response.model_id,
             "agent_id": effective_request.agent_id,
             "branch_id": effective_request.branch_id,
@@ -163,7 +183,12 @@ class LLMClient(ABC):
             "is_coordination": effective_request.is_coordination,
             "content": response.content,
             "tool_calls": [
-                {"call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments}
+                {
+                    "call_id": tc.call_id,
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                    **({"thought_signature": tc.thought_signature} if tc.thought_signature else {}),
+                }
                 for tc in response.tool_calls
             ],
             "thinking_text": response.thinking_text,
@@ -231,6 +256,8 @@ class LLMClient(ABC):
             raw_request=request,
             effective_request=effective_request,
             response=settled,
+            est_max_uncached=max_uncached,
+            est_min_cached=min_cached,
         )
         return settled
 

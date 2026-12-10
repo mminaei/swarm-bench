@@ -52,12 +52,19 @@ _CHECKLIST_CLAUSES = "\n".join(
 SAS_SYSTEM_PROMPT = f"{_SAS_CORE_INSTRUCTIONS}\n\n{_CHECKLIST_CLAUSES}"
 
 
-def _is_verified_feasible(fwd: ForwardResult) -> bool:
+def _is_verified_feasible(env: EngineeringEnv, state: ModelState, fwd: ForwardResult) -> bool:
     if not fwd.all_finite or not fwd.dynamic_bounds_ok:
         return False
     if fwd.mass_residual >= CONSERVATION_RESIDUAL_TOL:
         return False
-    return fwd.energy_residual is None or fwd.energy_residual < CONSERVATION_RESIDUAL_TOL
+    if fwd.energy_residual is not None and fwd.energy_residual >= CONSERVATION_RESIDUAL_TOL:
+        return False
+    for qk, (lo, hi) in env.static_bounds().items():
+        section, key = qk.split(".", 1)
+        val = state.params.get(key) if section == "params" else state.controls.get(key)
+        if val is None or val < lo or val > hi:
+            return False
+    return True
 
 
 class SASArm(ArmRunner):
@@ -90,7 +97,7 @@ class SASArm(ArmRunner):
         def _record_verification(state: ModelState, fwd: ForwardResult) -> None:
             nonlocal best_verified_state, best_verified_obj, last_verified_hash
             last_verified_hash = state.state_hash()
-            if _is_verified_feasible(fwd) and (
+            if _is_verified_feasible(env, state, fwd) and (
                 best_verified_state is None or fwd.scalar_objective > best_verified_obj
             ):
                 best_verified_state = state
@@ -127,10 +134,18 @@ class SASArm(ArmRunner):
                 resp = llm.complete(req, ledger)
                 sim_wall_time_s += resp.simulated_latency_s
 
-                assistant_text = resp.content or json.dumps(
-                    [tc.name for tc in resp.tool_calls], sort_keys=True
+                assistant_text = resp.content or (
+                    ""
+                    if resp.tool_calls
+                    else json.dumps([tc.name for tc in resp.tool_calls], sort_keys=True)
                 )
-                messages.append(ChatMessage(role="assistant", content=assistant_text))
+                messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=assistant_text,
+                        tool_calls=resp.tool_calls,
+                    )
+                )
 
                 if not resp.tool_calls:
                     if best_verified_state is not None and (
@@ -199,8 +214,8 @@ class SASArm(ArmRunner):
                         }
                     elif name == "apply_edit":
                         updates = args.get("updates")
-                        upd_dict = updates if isinstance(updates, dict) else {}
-                        cand, ops = toolbox.apply_edit(current_state, upd_dict)
+                        upd_arg = updates if isinstance(updates, (dict, str)) else {}
+                        cand, ops = toolbox.apply_edit(current_state, upd_arg)
                         current_state = cand
                         # If adjoint is disabled, verify continuous edits via run_forward
                         if (
@@ -212,7 +227,7 @@ class SASArm(ArmRunner):
                             fwd_check = toolbox.run_forward(current_state)
                             sim_wall_time_s += fwd_check.wall_time_s
                             _record_verification(current_state, fwd_check)
-                            if not _is_verified_feasible(fwd_check) and (
+                            if not _is_verified_feasible(env, current_state, fwd_check) and (
                                 best_verified_state is not None
                             ):
                                 current_state = best_verified_state

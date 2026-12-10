@@ -30,7 +30,7 @@
   ],
   "execution_mode": "MOCK_MECHANICS",
   "gate_id": "gate-s2",
-  "generated_utc": "2026-12-10T07:30:58.729059+00:00",
+  "generated_utc": "2026-12-10T15:12:43.186044+00:00",
   "metrics": {
     "corruption_count_by_arm": {
       "MAS-Guided": 0,
@@ -74,9 +74,9 @@
   },
   "model_id": "mock-frontier-v1",
   "provenance": {
-    "git_commit": "511ddd54183c71ddd7fda845aa1c762622ae3b9b",
+    "git_commit": "595407afe662ff00a6eff409642b13038acf7ac5",
     "git_dirty": true,
-    "pricing_sha256": "4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc",
+    "pricing_sha256": "c979ffc621bfda8c4f90f929d99fa62d661125bb6fb50cbc3017782573e55ade",
     "python_version": "3.12.16",
     "real_api_spend_usd": 0.0
   },

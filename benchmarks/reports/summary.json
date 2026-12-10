@@ -67,12 +67,12 @@
       "verdict_detail": "FAIL (SAS_WINS)"
     }
   },
-  "generated_utc": "2026-12-10T07:32:06.727713+00:00",
-  "git_commit": "511ddd54183c71ddd7fda845aa1c762622ae3b9b",
+  "generated_utc": "2026-12-10T15:13:58.924472+00:00",
+  "git_commit": "595407afe662ff00a6eff409642b13038acf7ac5",
   "model_ids": [
     "mock-frontier-v1"
   ],
-  "pricing_sha256": "4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc",
+  "pricing_sha256": "c979ffc621bfda8c4f90f929d99fa62d661125bb6fb50cbc3017782573e55ade",
   "real_api_spend_usd": 0.0,
   "schema_version": "1.0.0"
 }

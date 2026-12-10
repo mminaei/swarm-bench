@@ -14,6 +14,19 @@ class ReplayMismatchError(RuntimeError):
     """Raised when a replay request diverges from recorded traces.jsonl."""
 
 
+def _detect_live_source(records: list[dict[str, Any]]) -> bool:
+    for rec in records:
+        kind = rec.get("client_kind")
+        if kind == "live":
+            return True
+        if kind == "mock":
+            return False
+        raw_payload = rec.get("raw_provider_payload")
+        if isinstance(raw_payload, dict) and raw_payload and "mock_seed" not in raw_payload:
+            return True
+    return False
+
+
 class ReplayLLMClient(LLMClient):
     """Deterministic zero-spend client serving previously recorded traces.jsonl entries.
 
@@ -29,6 +42,8 @@ class ReplayLLMClient(LLMClient):
         self._records: list[dict[str, Any]] = [
             json.loads(line) for line in lines if line.strip()
         ]
+        self._is_live_source = _detect_live_source(self._records)
+        self._client_kind = "live" if self._is_live_source else "mock"
         self._records_by_agent: dict[str, list[dict[str, Any]]] = {}
         for rec in self._records:
             aid = str(rec.get("agent_id", "agent"))
@@ -63,11 +78,16 @@ class ReplayLLMClient(LLMClient):
             recs = self._records_by_agent.get(request.agent_id, ())
             cursor = self._cursor_by_agent.get(request.agent_id, 0)
             if cursor >= len(recs):
-                # Allow complete()->reserve_llm() to raise BudgetExhaustedError when the
-                # original run stopped on budget exhaustion; unexpected post-EOF calls still
-                # raise ReplayMismatchError inside _dispatch.
+                # Mirror original client's pre-call reservation heuristic at post-EOF so
+                # calls that stopped due to BudgetExhaustedError terminate at reserve_llm().
+                if self._is_live_source:
+                    return (int(len(prefix_tokens) * 1.20) + 32, 0)
                 return (len(prefix_tokens), 0)
         rec = self._peek_record_and_verify(request)
+        if "est_max_uncached" in rec and "est_min_cached" in rec:
+            return (int(rec["est_max_uncached"]), int(rec["est_min_cached"]))
+        if self._is_live_source:
+            return (int(len(prefix_tokens) * 1.20) + 32, 0)
         usage = rec["usage"]
         return (int(usage["input_tokens_uncached"]), int(usage["input_tokens_cached"]))
 
@@ -103,6 +123,7 @@ class ReplayLLMClient(LLMClient):
                 call_id=str(tc["call_id"]),
                 name=str(tc["name"]),
                 arguments=dict(tc["arguments"]),
+                thought_signature=tc.get("thought_signature"),
             )
             for tc in rec.get("tool_calls", ())
         )

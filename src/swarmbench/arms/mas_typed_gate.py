@@ -36,11 +36,10 @@ from swarmbench.state.models import ModelState, StatePatch
 from swarmbench.state.store import CommitOutcome, TypedStateStore
 
 _TYPED_WORKER_SYS_PROMPT = (
-    "You are an autonomous branch specialist operating over a strict typed state store with "
-    "deterministic physical verification. You own ONLY your assigned branch keys. Repair any "
-    "discrete domain/unit anomalies first, use exact or coarse sensitivities to propose strictly "
-    "bounded continuous improvements, and emit compact typed propose_patch calls anchored to "
-    "base_commit. Never invent claim_metrics unless verified."
+    "You own only your assigned branch keys over an MVCC store. Repair discrete faults "
+    "(unit_scale='1.0', check_valve=1, heater_polarity=1, legacy_alias_lock=False), "
+    "satisfy conservation (<1e-4), and maximize scalar_objective J (positive gradients = ascent). "
+    "Emit flat qualified keys in propose_patch. Never invent unverified claim_metrics."
 )
 
 
@@ -171,8 +170,8 @@ def run_typed_worker_branch(
             thread_messages.append(
                 ChatMessage(
                     role="assistant",
-                    content=resp.content
-                    or json.dumps([tc.name for tc in resp.tool_calls], sort_keys=True),
+                    content=resp.content,
+                    tool_calls=resp.tool_calls,
                 )
             )
 
@@ -182,8 +181,8 @@ def run_typed_worker_branch(
             tc = resp.tool_calls[0]
             if tc.name == "propose_patch":
                 upd = tc.arguments.get("updates")
-                upd_dict = upd if isinstance(upd, dict) else {}
-                ops = updates_dict_to_patch_ops(local_state, upd_dict, allowed_keys=allowed_keys)
+                upd_arg = upd if isinstance(upd, (dict, str)) else {}
+                ops = updates_dict_to_patch_ops(local_state, upd_arg, allowed_keys=allowed_keys)
                 if ops:
                     raw_claims = tc.arguments.get("claim_metrics")
                     claims: dict[str, float] = {}
@@ -201,7 +200,7 @@ def run_typed_worker_branch(
                     )
                     proposed_patch = patch
                     new_state, _ = toolbox.apply_edit(
-                        local_state, upd_dict, allowed_keys=allowed_keys
+                        local_state, upd_arg, allowed_keys=allowed_keys
                     )
                     cand_hash = new_state.state_hash()
                     thread_messages.append(
@@ -215,12 +214,45 @@ def run_typed_worker_branch(
                             ),
                         )
                     )
+                else:
+                    thread_messages.append(
+                        ChatMessage(
+                            role="tool",
+                            name="propose_patch",
+                            tool_call_id=tc.call_id,
+                            content=json.dumps(
+                                {
+                                    "queued_patch_id": None,
+                                    "num_ops": 0,
+                                    "error": (
+                                        "No valid ops parsed; pass flat qualified keys in "
+                                        f"allowed set {sorted(allowed_keys)}"
+                                    ),
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    )
+                    continue
+                break
+
+            if tc.name == "finish":
+                thread_messages.append(
+                    ChatMessage(
+                        role="tool",
+                        name="finish",
+                        tool_call_id=tc.call_id,
+                        content=json.dumps({"finished": True}),
+                    )
+                )
                 break
 
             # Keep >= 1.0 SU inside branch_ledger reserved for MergeGate verification
             rem_su = branch_ledger.snapshot().remaining_solver_units
             tool_out: dict[str, Any]
-            if tc.name == "run_adjoint":
+            if tc.name == "read_state":
+                tool_out = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
+            elif tc.name == "run_adjoint":
                 if rem_su < 2.5:
                     tool_out = {"skipped": "reserved_for_merge_gate"}
                     thread_messages.append(
@@ -463,7 +495,19 @@ class MASTypedGateArm(ArmRunner):
             if any(p.exhausted for p in proposals):
                 status = "BUDGET_EXHAUSTED"
 
-            paired = [(p, branch_ledgers[p.branch_id]) for p in proposals]
+            ordered_proposals = sorted(
+                proposals,
+                key=lambda p: (
+                    0
+                    if (
+                        p.patch is not None
+                        and any(op.op.value == "set_discrete" for op in p.patch.ops)
+                    )
+                    else 1,
+                    p.branch_id,
+                ),
+            )
+            paired = [(p, branch_ledgers[p.branch_id]) for p in ordered_proposals]
             commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(
                 env=env,
                 store=store,

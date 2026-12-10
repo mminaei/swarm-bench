@@ -33,3 +33,11 @@ input_cached_per_1m_usd = 0.3125
 output_per_1m_usd = 10.00
 thinking_per_1m_usd = 10.00
 min_cacheable_prefix_tokens = 1024
+
+[models."gemini-3.8-flash"]
+provider = "gemini"
+input_uncached_per_1m_usd = 0.75
+input_cached_per_1m_usd = 0.075
+output_per_1m_usd = 3.75
+thinking_per_1m_usd = 3.75
+min_cacheable_prefix_tokens = 1024
