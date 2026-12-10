@@ -59,3 +59,20 @@ This file records any tension, ambiguity, or architectural clarification discove
      - `MEDIUM`: `max_usd = 0.25`, `max_solver_units = 60.0`
      - `HIGH`: `max_usd = 0.60`, `max_solver_units = 120.0`
   3. Note for Track 1 (`ressim`, `< 2 s` per solve): uses the same `LOW`/`MEDIUM`/`HIGH` USD caps and optional track-specific solver-unit caps (`16.0`, `36.0`, `72.0`) if runtime budgeting requires, explicitly recorded in `GateReport` and `provenance.json`.
+
+---
+
+## C6 — Honest `MOCK_MECHANICS` Calibration Findings (Gates S3, S4, S5)
+
+- **Spec Reference:** Section 2 (Rule 1: Honest Verdicts Only), Section 8 (Acceptance Gates S3–S5), `docs/briefs/task-13.md`, `docs/briefs/task-14.md`.
+- **Observation (`--mode mock`, `mock-frontier-v1`, NetFlow seeds `101..105`):**
+  1. All `FIXED` mechanics invariants across S1–S5 passed:
+     - Gate S1 (`PASS`): `0` USD/SU overdrafts across `14` runs, `0` unbilled calls, `0.00e+00` Decimal pricing error, bit-for-bit replay exact at `$0.0` real API spend.
+     - Gate S2 (`PASS`): `MAS-TypedGate` `0/20` corruption, `MAS-Guided` `0/20` corruption, `MAS-Prose` `20/20` corruption (`100%`) across the 4-scenario Chaos Suite.
+     - Gate S3 `FIXED` checks (`PASS`): symmetric coordination token reduction = `94.9%` (`0.3668` prose vs `0.0186` typed-gate), `0` overdrafts.
+     - Gate S4 & S5 `FIXED` checks (`PASS`): `0` overdrafts, `0` `MAS-Guided` invariant violations at `MEDIUM`/`HIGH`, `0` adjoint calls in Gate S5 (`exact_adjoint_enabled=False`).
+  2. Honest `CALIBRATE` outcomes recorded verbatim without prompt/capability tuning:
+     - **Gate S3 (`FAIL (scheduler_top_half_solver_share)`):** Measured `55.0%` (`0.5499`, threshold `>= 0.70`). In `NetFlowEnv` seeds `101..105`, 3 of 4 subnets carry injected startup discrete faults so `branch_invariant_severity` legitimately funds defective low-sensitivity subnets in early rounds before `MEDIUM` USD cap (`$0.25`) terminates, whereas `CreditScheduler` unit tests on skewed clean instances achieve `>= 70%`.
+     - **Gate S4 (`FAIL (SAS_WINS)`):** `(MAS-Guided-T1 - SAS)` mean = `+0.000` (`[+0.000, +0.000]`) at `MEDIUM`, `-3.094` (`[-9.283, +0.000]`) at `HIGH`, `-19.163` at `LOW`; `MAS-Guided-T1` beats `MAS-Prose` at `MEDIUM` (`+43.737`) and `HIGH` (`+36.882`). With full tool parity and KV-cache discounts in mock mode, continuous-context `SAS` matches or beats `MAS-Guided-T1`.
+     - **Gate S5 (`FAIL (SAS_WINS)`):** `(MAS-Guided-T2 - SAS)` mean = `-6.258` (`MEDIUM`), `-1.991` (`HIGH`); `MAS-Guided-T2` vs `MAS-Prose` is `MARGINAL` (`+24.088` `MEDIUM`, `+6.000` `HIGH`).
+- **Track 1 (`ressim`) CLI default:** Default `--track` on `swarmbench gate` stays `"netflow"` so CI and `test_report_generation.py` complete in ~75s (`--track ressim` and `--track both` remain available on CLI and Python API).

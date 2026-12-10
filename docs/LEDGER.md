@@ -19,4 +19,4 @@ Single source of progress truth across planning, review, and implementation runs
 | Task 11 | Baseline arms: Arm A (`SAS`) & Arm B (`MAS-Prose`) | Phase 4 | DONE | `docs/briefs/task-11.md` | PASS (6/6 new, 93/93 total, ruff+mypy clean) |
 | Task 12 | Proposed arms: Arm C (`MAS-TypedGate`) & Arm D (`MAS-Guided` T1/T2) | Phase 4 | DONE | `docs/briefs/task-12.md` | PASS (8/8 new, 101/101 total, ruff+mypy clean) |
 | Task 13 | Gates S1–S5 benchmark runners & paired bootstrap CIs | Phase 5 | DONE | `docs/briefs/task-13.md` | PASS (6/6 new, 107/107 total, ruff+mypy clean) |
-| Task 14 | Report & chart generator + end-to-end `$0` mock validation | Phase 5 | PLANNED | `docs/briefs/task-14.md` | PENDING |
+| Task 14 | Report & chart generator + end-to-end `$0` mock validation | Phase 5 | DONE | `docs/briefs/task-14.md` | MOCK_MECHANICS: S1=PASS, S2=PASS, S3=FAIL(scheduler_top_half_solver_share:55.0%, coord_red=94.9% PASS), S4=FAIL(SAS_WINS), S5=FAIL(SAS_WINS); all FIXED checks PASS; ruff+mypy clean |

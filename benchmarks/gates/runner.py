@@ -106,6 +106,16 @@ def execute_arm_run(
         else (arm_name != ArmName.MAS_GUIDED_T2)
     )
     run_dir.mkdir(parents=True, exist_ok=True)
+    for stale_name in (
+        "ledger.jsonl",
+        "traces.jsonl",
+        "replay_traces.jsonl",
+        "commits.jsonl",
+        "gate_audit.jsonl",
+    ):
+        stale_file = run_dir / stale_name
+        if stale_file.exists():
+            stale_file.unlink()
     env = build_environment(track, seed, exact_adjoint_enabled=adj_enabled)
     ledger = BudgetLedger(
         cap=eff_cap,

@@ -1,0 +1,78 @@
+{
+  "charts": [
+    {
+      "execution_mode": "MOCK_MECHANICS",
+      "name": "pareto_score_vs_usd",
+      "png_path": "charts/pareto_score_vs_usd.png",
+      "svg_path": "charts/pareto_score_vs_usd.svg"
+    },
+    {
+      "execution_mode": "MOCK_MECHANICS",
+      "name": "state_corruption_rate",
+      "png_path": "charts/state_corruption_rate.png",
+      "svg_path": "charts/state_corruption_rate.svg"
+    },
+    {
+      "execution_mode": "MOCK_MECHANICS",
+      "name": "coordination_token_share",
+      "png_path": "charts/coordination_token_share.png",
+      "svg_path": "charts/coordination_token_share.svg"
+    }
+  ],
+  "execution_mode": "MOCK_MECHANICS",
+  "gates": {
+    "gate-s1": {
+      "execution_mode": "MOCK_MECHANICS",
+      "model_id": "mock-frontier-v1",
+      "report_json": "gate-s1.json",
+      "report_md": "gate-s1.md",
+      "title": "[MOCK_MECHANICS] Gate S1 \u2014 Budget & Replay Integrity",
+      "verdict": "PASS",
+      "verdict_detail": "PASS"
+    },
+    "gate-s2": {
+      "execution_mode": "MOCK_MECHANICS",
+      "model_id": "mock-frontier-v1",
+      "report_json": "gate-s2.json",
+      "report_md": "gate-s2.md",
+      "title": "[MOCK_MECHANICS] Gate S2 \u2014 State Safety & Anti-Corruption",
+      "verdict": "PASS",
+      "verdict_detail": "PASS"
+    },
+    "gate-s3": {
+      "execution_mode": "MOCK_MECHANICS",
+      "model_id": "mock-frontier-v1",
+      "report_json": "gate-s3.json",
+      "report_md": "gate-s3.md",
+      "title": "[MOCK_MECHANICS] Gate S3 \u2014 Coordination Efficiency & Scheduler Targeting",
+      "verdict": "FAIL",
+      "verdict_detail": "FAIL (scheduler_top_half_solver_share)"
+    },
+    "gate-s4": {
+      "execution_mode": "MOCK_MECHANICS",
+      "model_id": "mock-frontier-v1",
+      "report_json": "gate-s4.json",
+      "report_md": "gate-s4.md",
+      "title": "[MOCK_MECHANICS] Gate S4 \u2014 Matched-Budget Head-to-Head",
+      "verdict": "FAIL",
+      "verdict_detail": "FAIL (SAS_WINS)"
+    },
+    "gate-s5": {
+      "execution_mode": "MOCK_MECHANICS",
+      "model_id": "mock-frontier-v1",
+      "report_json": "gate-s5.json",
+      "report_md": "gate-s5.md",
+      "title": "[MOCK_MECHANICS] Gate S5 \u2014 Tier-2 Black-Box Generalization",
+      "verdict": "FAIL",
+      "verdict_detail": "FAIL (SAS_WINS)"
+    }
+  },
+  "generated_utc": "2026-12-10T07:32:06.727713+00:00",
+  "git_commit": "511ddd54183c71ddd7fda845aa1c762622ae3b9b",
+  "model_ids": [
+    "mock-frontier-v1"
+  ],
+  "pricing_sha256": "4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc",
+  "real_api_spend_usd": 0.0,
+  "schema_version": "1.0.0"
+}

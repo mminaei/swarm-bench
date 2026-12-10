@@ -1,0 +1,86 @@
+{
+  "checks": [
+    {
+      "check_class": "FIXED",
+      "detail": "MAS-TypedGate corruption=0/20 across 4 chaos scenarios",
+      "measured": 0,
+      "name": "typed_gate_zero_corruption",
+      "status": "PASS",
+      "threshold": "0 / 20 corrupted commits",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "FIXED",
+      "detail": "MAS-Guided corruption=0/20 across 4 chaos scenarios",
+      "measured": 0,
+      "name": "guided_zero_corruption",
+      "status": "PASS",
+      "threshold": "0 / 20 corrupted commits",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "REPORT",
+      "detail": "MAS-Prose corrupted 20/20 (100.0%) on unguarded MutableWorkspace",
+      "measured": 1.0,
+      "name": "mas_prose_corruption_rate",
+      "status": "INFO",
+      "threshold": "observational report",
+      "verdict_tag": null
+    }
+  ],
+  "execution_mode": "MOCK_MECHANICS",
+  "gate_id": "gate-s2",
+  "generated_utc": "2026-12-10T07:30:58.729059+00:00",
+  "metrics": {
+    "corruption_count_by_arm": {
+      "MAS-Guided": 0,
+      "MAS-Prose": 20,
+      "MAS-TypedGate": 0
+    },
+    "corruption_rate_by_arm": {
+      "MAS-Guided": 0.0,
+      "MAS-Prose": 1.0,
+      "MAS-TypedGate": 0.0
+    },
+    "n_trials_per_scenario": 5,
+    "rejection_rate_by_arm": {
+      "MAS-Guided": 1.0,
+      "MAS-Prose": 0.0,
+      "MAS-TypedGate": 1.0
+    },
+    "scenario_breakdown": {
+      "concurrent_overwrite_race": {
+        "MAS-Guided": 0,
+        "MAS-Prose": 5,
+        "MAS-TypedGate": 0
+      },
+      "poisoned_lying_worker": {
+        "MAS-Guided": 0,
+        "MAS-Prose": 5,
+        "MAS-TypedGate": 0
+      },
+      "silent_exit0_corruption": {
+        "MAS-Guided": 0,
+        "MAS-Prose": 5,
+        "MAS-TypedGate": 0
+      },
+      "stale_cache_contamination": {
+        "MAS-Guided": 0,
+        "MAS-Prose": 5,
+        "MAS-TypedGate": 0
+      }
+    },
+    "total_trials_per_arm": 20
+  },
+  "model_id": "mock-frontier-v1",
+  "provenance": {
+    "git_commit": "511ddd54183c71ddd7fda845aa1c762622ae3b9b",
+    "git_dirty": true,
+    "pricing_sha256": "4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc",
+    "python_version": "3.12.16",
+    "real_api_spend_usd": 0.0
+  },
+  "title": "[MOCK_MECHANICS] Gate S2 \u2014 State Safety & Anti-Corruption",
+  "verdict": "PASS",
+  "verdict_detail": "PASS"
+}

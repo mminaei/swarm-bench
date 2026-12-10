@@ -6,11 +6,17 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from benchmarks.gates.harness.models import CheckClass, CheckStatus, GateVerdict
-from benchmarks.gates.runner import execute_arm_run, run_gates
-
 from swarmbench import __version__
 from swarmbench.config import DEFAULT_MOCK_MODEL_ID, ArmName, BudgetTier, ExecutionMode
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _ensure_repo_root_on_path() -> None:
+    if (_REPO_ROOT / "benchmarks").is_dir():
+        root_str = str(_REPO_ROOT)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
 
 _MODE_MAP: dict[str, ExecutionMode] = {
     "mock": ExecutionMode.MOCK_MECHANICS,
@@ -55,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gate_parser.add_argument("--mode", choices=["mock", "live", "replay"], default="mock")
     gate_parser.add_argument("--model", type=str, default=None)
-    gate_parser.add_argument("--track", choices=["netflow", "ressim", "both"], default=None)
+    gate_parser.add_argument("--track", choices=["netflow", "ressim", "both"], default="netflow")
     gate_parser.add_argument("--out", type=str, default="benchmarks/reports")
     gate_parser.add_argument("--work-dir", type=str, default="runs/gates")
     gate_parser.add_argument(
@@ -89,6 +95,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        _ensure_repo_root_on_path()
+        from benchmarks.gates.runner import execute_arm_run
+
         mode = _MODE_MAP[args.mode]
         try:
             model_id = _resolve_model(mode, args.model)
@@ -123,6 +132,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "gate":
+        _ensure_repo_root_on_path()
+        from benchmarks.gates.harness.models import CheckClass, CheckStatus, GateVerdict
+        from benchmarks.gates.runner import run_gates
+
         mode = _MODE_MAP[args.mode]
         try:
             model_id = _resolve_model(mode, args.model)
@@ -159,8 +172,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "report":
-        print("Error: Wired in Task 14", file=sys.stderr)
-        return 2
+        _ensure_repo_root_on_path()
+        from benchmarks.reports import generate_all_charts, generate_summary_report
+
+        reports_dir = Path(args.reports_dir)
+        out_dir = Path(args.out)
+        try:
+            charts = generate_all_charts(reports_dir, out_dir / "charts")
+            summary_json, summary_md = generate_summary_report(
+                reports_dir, charts, out_dir=out_dir
+            )
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Generated {len(charts)} charts -> {out_dir / 'charts'}")
+        print(f"Summary written -> {summary_json} and {summary_md}")
+        return 0
 
     parser.print_help(sys.stderr)
     return 2

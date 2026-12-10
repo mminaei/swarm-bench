@@ -1,0 +1,144 @@
+{
+  "checks": [
+    {
+      "check_class": "FIXED",
+      "detail": "Max spent_usd / max_usd across 14 runs = 0.978828",
+      "measured": 0.978828,
+      "name": "zero_overdraft_usd",
+      "status": "PASS",
+      "threshold": "<= 1.00 * max_usd",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "FIXED",
+      "detail": "Max spent_su / max_su across 14 runs = 0.875000",
+      "measured": 0.875,
+      "name": "zero_overdraft_solver",
+      "status": "PASS",
+      "threshold": "<= 1.00 * max_solver_units",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "FIXED",
+      "detail": "SAS cached tokens=290553, max Decimal err=0.000e+00",
+      "measured": 0.0,
+      "name": "exact_cached_pricing_arithmetic",
+      "status": "PASS",
+      "threshold": "cached_tok > 0 AND max_err <= 1e-12",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "FIXED",
+      "detail": "repeat_diffs=[], replay_diffs=[], replay_real_spend=0.0",
+      "measured": 0,
+      "name": "bit_for_bit_reproducibility_and_replay",
+      "status": "PASS",
+      "threshold": "0 mismatches AND replay_real_spend == 0.0",
+      "verdict_tag": null
+    },
+    {
+      "check_class": "FIXED",
+      "detail": "mismatches=[]",
+      "measured": 0,
+      "name": "zero_unbilled_calls",
+      "status": "PASS",
+      "threshold": "0 unbilled LLM or solver calls",
+      "verdict_tag": null
+    }
+  ],
+  "execution_mode": "MOCK_MECHANICS",
+  "gate_id": "gate-s1",
+  "generated_utc": "2026-12-10T07:30:56.520243+00:00",
+  "metrics": {
+    "max_pricing_error_usd": 0.0,
+    "max_solver_ratio": 0.875,
+    "max_usd_ratio": 0.9788281249999999,
+    "n_total_runs": 14,
+    "runs": {
+      "LOW:MAS-Guided-T1": {
+        "cached_input_token_share": 0.4488354011020588,
+        "composite_score": 65.0,
+        "max_solver_units": 24.0,
+        "max_usd": 0.08,
+        "spent_solver_units": 21.0,
+        "spent_usd": 0.06664925,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "LOW:MAS-Prose": {
+        "cached_input_token_share": 0.0,
+        "composite_score": 0.0,
+        "max_solver_units": 24.0,
+        "max_usd": 0.08,
+        "spent_solver_units": 6.0,
+        "spent_usd": 0.0686525,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "LOW:MAS-TypedGate": {
+        "cached_input_token_share": 0.0,
+        "composite_score": 0.0,
+        "max_solver_units": 24.0,
+        "max_usd": 0.08,
+        "spent_solver_units": 6.0,
+        "spent_usd": 0.02146,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "LOW:SAS": {
+        "cached_input_token_share": 0.6874930990425414,
+        "composite_score": 45.13351100233451,
+        "max_solver_units": 24.0,
+        "max_usd": 0.08,
+        "spent_solver_units": 3.0,
+        "spent_usd": 0.07830625,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "MEDIUM:MAS-Guided-T1": {
+        "cached_input_token_share": 0.6878720855220717,
+        "composite_score": 65.0,
+        "max_solver_units": 60.0,
+        "max_usd": 0.25,
+        "spent_solver_units": 33.5,
+        "spent_usd": 0.15815275,
+        "status": "COMPLETED"
+      },
+      "MEDIUM:MAS-Prose": {
+        "cached_input_token_share": 0.0,
+        "composite_score": 0.0,
+        "max_solver_units": 60.0,
+        "max_usd": 0.25,
+        "spent_solver_units": 13.5,
+        "spent_usd": 0.2273275,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "MEDIUM:MAS-TypedGate": {
+        "cached_input_token_share": 0.6020052135552436,
+        "composite_score": 53.14630991944597,
+        "max_solver_units": 60.0,
+        "max_usd": 0.25,
+        "spent_solver_units": 23.0,
+        "spent_usd": 0.143121,
+        "status": "BUDGET_EXHAUSTED"
+      },
+      "MEDIUM:SAS": {
+        "cached_input_token_share": 0.8251216961621858,
+        "composite_score": 65.0,
+        "max_solver_units": 60.0,
+        "max_usd": 0.25,
+        "spent_solver_units": 9.0,
+        "spent_usd": 0.2401995,
+        "status": "BUDGET_EXHAUSTED"
+      }
+    },
+    "sas_cached_tokens_total": 290553
+  },
+  "model_id": "mock-frontier-v1",
+  "provenance": {
+    "git_commit": "511ddd54183c71ddd7fda845aa1c762622ae3b9b",
+    "git_dirty": true,
+    "pricing_sha256": "4fa860eb18976d7753f19799728ca57812a87a0ce1a35ed027bed331c95501cc",
+    "python_version": "3.12.16",
+    "real_api_spend_usd": 0.0
+  },
+  "title": "[MOCK_MECHANICS] Gate S1 \u2014 Budget & Replay Integrity",
+  "verdict": "PASS",
+  "verdict_detail": "PASS"
+}

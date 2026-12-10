@@ -120,11 +120,8 @@ def run_typed_worker_branch(
     cand_hash: str | None = None
 
     try:
-        # Allow multi-step local refinement proportional to allocated solver grant
-        # (higher-priority branches with larger SU grants can explore before proposing)
-        grant_su = snap_before.remaining_solver_units
-        max_substeps = 3 if grant_su >= 4.0 else 2
-        for substep in range(max_substeps):
+        # Up to 2 substeps per round: acquire local sensitivity if missing, then propose typed patch
+        for substep in range(2):
             state_view = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
             header_dict: dict[str, Any] = {
                 "branch_id": branch.branch_id,
