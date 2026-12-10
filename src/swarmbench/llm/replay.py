@@ -15,7 +15,12 @@ class ReplayMismatchError(RuntimeError):
 
 
 class ReplayLLMClient(LLMClient):
-    """Deterministic zero-spend client serving previously recorded traces.jsonl entries."""
+    """Deterministic zero-spend client serving previously recorded traces.jsonl entries.
+
+    Trace streams are indexed cleanly per `agent_id` in exact sequential FIFO order so
+    single-thread conversations enforce strict total ordering while concurrent multi-worker
+    swarms remain invariant to OS thread scheduling across parallel branches.
+    """
 
     def __init__(self, *, traces_path: Path, trace_path: Path | None = None) -> None:
         super().__init__(trace_path=trace_path)
@@ -24,30 +29,44 @@ class ReplayLLMClient(LLMClient):
         self._records: list[dict[str, Any]] = [
             json.loads(line) for line in lines if line.strip()
         ]
-        self._cursor = 0
+        self._records_by_agent: dict[str, list[dict[str, Any]]] = {}
+        for rec in self._records:
+            aid = str(rec.get("agent_id", "agent"))
+            self._records_by_agent.setdefault(aid, []).append(rec)
+        self._cursor_by_agent: dict[str, int] = {}
         self._replay_lock = threading.Lock()
 
     def _peek_record_and_verify(self, request: LLMRequest) -> dict[str, Any]:
         with self._replay_lock:
-            if self._cursor >= len(self._records):
+            recs = self._records_by_agent.get(request.agent_id, ())
+            cursor = self._cursor_by_agent.get(request.agent_id, 0)
+            if cursor >= len(recs):
                 raise ReplayMismatchError(
-                    f"Replay exhausted at cursor={self._cursor} (total={len(self._records)})"
+                    f"Replay exhausted for agent_id={request.agent_id!r} "
+                    f"at cursor={cursor} (total={len(recs)})"
                 )
-            rec = self._records[self._cursor]
+            rec = recs[cursor]
         req_hash = request_canonical_hash(request)
         expected_raw = rec.get("raw_request_hash")
         expected_eff = rec.get("request_hash")
         if req_hash not in {expected_raw, expected_eff}:
             raise ReplayMismatchError(
-                f"Replay request_hash mismatch at seq={self._cursor}: "
-                f"got {req_hash}, expected {expected_eff}"
+                f"Replay request_hash mismatch for agent_id={request.agent_id!r} "
+                f"at seq={cursor}: got {req_hash}, expected {expected_eff}"
             )
         return rec
 
     def estimate_guaranteed_cached_tokens(
         self, request: LLMRequest, prefix_tokens: tuple[str, ...]
     ) -> tuple[int, int]:
-        _ = prefix_tokens
+        with self._replay_lock:
+            recs = self._records_by_agent.get(request.agent_id, ())
+            cursor = self._cursor_by_agent.get(request.agent_id, 0)
+            if cursor >= len(recs):
+                # Allow complete()->reserve_llm() to raise BudgetExhaustedError when the
+                # original run stopped on budget exhaustion; unexpected post-EOF calls still
+                # raise ReplayMismatchError inside _dispatch.
+                return (len(prefix_tokens), 0)
         rec = self._peek_record_and_verify(request)
         usage = rec["usage"]
         return (int(usage["input_tokens_uncached"]), int(usage["input_tokens_cached"]))
@@ -55,18 +74,21 @@ class ReplayLLMClient(LLMClient):
     def _dispatch(self, request: LLMRequest, prompt_tokens: int) -> LLMResponse:
         _ = prompt_tokens
         with self._replay_lock:
-            if self._cursor >= len(self._records):
+            recs = self._records_by_agent.get(request.agent_id, ())
+            cursor = self._cursor_by_agent.get(request.agent_id, 0)
+            if cursor >= len(recs):
                 raise ReplayMismatchError(
-                    f"Replay exhausted at cursor={self._cursor} (total={len(self._records)})"
+                    f"Replay exhausted for agent_id={request.agent_id!r} "
+                    f"at cursor={cursor} (total={len(recs)})"
                 )
-            rec = self._records[self._cursor]
+            rec = recs[cursor]
             req_hash = request_canonical_hash(request)
             if req_hash not in {rec.get("raw_request_hash"), rec.get("request_hash")}:
                 raise ReplayMismatchError(
-                    f"Replay request_hash mismatch at seq={self._cursor}: "
-                    f"got {req_hash}, expected {rec.get('request_hash')}"
+                    f"Replay request_hash mismatch for agent_id={request.agent_id!r} "
+                    f"at seq={cursor}: got {req_hash}, expected {rec.get('request_hash')}"
                 )
-            self._cursor += 1
+            self._cursor_by_agent[request.agent_id] = cursor + 1
             self._dispatch_count += 1
 
         usage_raw = rec["usage"]

@@ -1,11 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
+
+from benchmarks.gates.harness.models import CheckClass, CheckStatus, GateVerdict
+from benchmarks.gates.runner import execute_arm_run, run_gates
 
 from swarmbench import __version__
-from swarmbench.config import ArmName, BudgetTier
+from swarmbench.config import DEFAULT_MOCK_MODEL_ID, ArmName, BudgetTier, ExecutionMode
+
+_MODE_MAP: dict[str, ExecutionMode] = {
+    "mock": ExecutionMode.MOCK_MECHANICS,
+    "live": ExecutionMode.LIVE_LLM_MEASURED,
+    "replay": ExecutionMode.REPLAY,
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,14 +55,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gate_parser.add_argument("--mode", choices=["mock", "live", "replay"], default="mock")
     gate_parser.add_argument("--model", type=str, default=None)
-    gate_parser.add_argument("--track", choices=["netflow", "ressim", "both"], default="netflow")
+    gate_parser.add_argument("--track", choices=["netflow", "ressim", "both"], default=None)
     gate_parser.add_argument("--out", type=str, default="benchmarks/reports")
+    gate_parser.add_argument("--work-dir", type=str, default="runs/gates")
+    gate_parser.add_argument(
+        "--strict-calibrate",
+        action="store_true",
+        help="Exit non-zero if any CALIBRATE check returns FAIL or MARGINAL.",
+    )
 
     report_parser = subparsers.add_parser("report", help="Generate summary reports and charts.")
     report_parser.add_argument("--reports-dir", type=str, default="benchmarks/reports")
     report_parser.add_argument("--out", type=str, default="benchmarks/reports")
 
     return parser
+
+
+def _resolve_model(mode: ExecutionMode, model: str | None) -> str:
+    if model is not None:
+        return model
+    if mode == ExecutionMode.LIVE_LLM_MEASURED:
+        raise ValueError("--model is required when --mode live is selected")
+    return DEFAULT_MOCK_MODEL_ID
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -63,9 +88,75 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"swarmbench {__version__}")
         return 0
 
-    if args.command in {"run", "gate"}:
-        print("Error: Wired in Task 13", file=sys.stderr)
-        return 2
+    if args.command == "run":
+        mode = _MODE_MAP[args.mode]
+        try:
+            model_id = _resolve_model(mode, args.model)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        res, _ = execute_arm_run(
+            arm_name=ArmName(args.arm),
+            track=args.track,
+            seed=args.seed,
+            tier=BudgetTier(args.tier),
+            execution_mode=mode,
+            model_id=model_id,
+            run_dir=Path(args.out),
+            replay_traces_path=Path(args.trace) if args.trace else None,
+        )
+        summary = {
+            "arm": res.arm_name.value,
+            "track": res.track,
+            "seed": res.seed,
+            "tier": res.budget_tier.value,
+            "execution_mode": res.execution_mode.value,
+            "status": res.status,
+            "composite_score": res.oracle_score.composite_score,
+            "invariants_passed": res.oracle_score.invariants_passed,
+            "spent_usd": res.budget_snapshot.spent_usd,
+            "spent_solver_units": res.budget_snapshot.spent_solver_units,
+            "final_state_hash": res.final_state_hash,
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "gate":
+        mode = _MODE_MAP[args.mode]
+        try:
+            model_id = _resolve_model(mode, args.model)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        reports = run_gates(
+            [args.gate],
+            execution_mode=mode,
+            model_id=model_id,
+            reports_dir=Path(args.out),
+            work_dir=Path(args.work_dir),
+            track=args.track,
+        )
+        fixed_failed = False
+        calibrate_failed = False
+        for gate_id, report in reports.items():
+            print(f"{gate_id} [{report.execution_mode.value}]: {report.verdict_detail}")
+            for chk in report.checks:
+                if chk.check_class == CheckClass.FIXED:
+                    if (
+                        chk.status == CheckStatus.SKIPPED
+                        and chk.verdict_tag == "RESSIM_NOT_INSTALLED"
+                    ):
+                        continue
+                    if chk.status != CheckStatus.PASS:
+                        fixed_failed = True
+            if report.verdict != GateVerdict.PASS:
+                calibrate_failed = True
+
+        if fixed_failed or (args.strict_calibrate and calibrate_failed):
+            return 1
+        return 0
 
     if args.command == "report":
         print("Error: Wired in Task 14", file=sys.stderr)
