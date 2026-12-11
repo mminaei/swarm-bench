@@ -211,3 +211,41 @@ def test_allocations_never_exceed_remaining_budget_even_near_zero() -> None:
     assert empty_alloc.grants == ()
     assert empty_alloc.total_usd_granted == 0.0
     assert empty_alloc.total_solver_units_granted == 0.0
+
+
+def test_two_gate_rejections_do_not_falsely_plateau_active_branch() -> None:
+    bids = ("branch-0", "branch-1")
+    scheduler = CreditScheduler(
+        bids, SchedulerConfig(max_consecutive_rejections=3, plateau_patience=2)
+    )
+    sens = _make_sens({"branch-0": 5.0, "branch-1": 2.0})
+    scheduler.update_signals(sens, {"branch-0": 0.0, "branch-1": 0.0})
+
+    for _ in range(2):
+        scheduler.record_round_outcomes(
+            (
+                BranchRoundOutcome(
+                    branch_id="branch-0",
+                    rel_objective_gain=0.0,
+                    gate_accepted=False,
+                    usd_spent=0.01,
+                    solver_units_spent=1.0,
+                ),
+            )
+        )
+    assert scheduler.states()["branch-0"].status == BranchStatus.ACTIVE
+    alloc = scheduler.allocate_round(2, _make_snapshot())
+    assert any(g.branch_id == "branch-0" for g in alloc.grants)
+
+    scheduler.record_round_outcomes(
+        (
+            BranchRoundOutcome(
+                branch_id="branch-0",
+                rel_objective_gain=0.0,
+                gate_accepted=False,
+                usd_spent=0.01,
+                solver_units_spent=1.0,
+            ),
+        )
+    )
+    assert scheduler.states()["branch-0"].status == BranchStatus.TERMINATED_VIOLATIONS

@@ -44,6 +44,7 @@ def _run_arm(
     exact_adjoint_enabled: bool = True,
     capability: MockAgentCapability | None = None,
     run_dir: Path | None = None,
+    max_steps: int = 40,
 ) -> tuple[ArmRunResult, BudgetLedger]:
     pricing = _pricing()
     eff_cap = cap if cap is not None else get_budget_cap("netflow", tier)
@@ -69,6 +70,7 @@ def _run_arm(
         budget_tier=tier,
         budget_cap=eff_cap,
         execution_mode=ExecutionMode.MOCK_MECHANICS,
+        max_steps=max_steps,
         run_dir=run_dir,
     )
     res = runner.run(env, llm, ledger, cfg)
@@ -143,10 +145,25 @@ def test_mas_guided_t1_targets_top_sensitivity_branches_and_respects_budget() ->
 
     sens = res.initial_branch_sensitivities
     assert len(sens) == 4
-    ranked = sorted(sens.keys(), key=lambda bid: (-sens[bid], bid))
+    full_worker_su = {bid: su for bid, su in res.branch_solver_units.items() if bid in sens}
+    assert sum(full_worker_su.values()) > 0.0
+
+    # Verify initial-sensitivity targeting on the pre-reallocation window (before
+    # post-convergence dynamic reallocation under budget-driven rounds shifts compute
+    # toward secondary active branches).
+    res_early, _ = _run_arm(
+        MASGuidedArm(sensitivity_tier=SensitivityTier.TIER_1_ADJOINT),
+        ArmName.MAS_GUIDED_T1,
+        seed=101,
+        tier=BudgetTier.MEDIUM,
+        max_steps=6,
+    )
+    early_sens = res_early.initial_branch_sensitivities
+    assert len(early_sens) == 4
+    ranked = sorted(early_sens.keys(), key=lambda bid: (-early_sens[bid], bid))
     top_k = math.ceil(len(ranked) / 2)
     top_ids = set(ranked[:top_k])
-    worker_su = {bid: su for bid, su in res.branch_solver_units.items() if bid in sens}
+    worker_su = {bid: su for bid, su in res_early.branch_solver_units.items() if bid in early_sens}
     top_spent = sum(worker_su.get(bid, 0.0) for bid in top_ids)
     total_worker_spent = sum(worker_su.values())
     assert total_worker_spent > 0.0

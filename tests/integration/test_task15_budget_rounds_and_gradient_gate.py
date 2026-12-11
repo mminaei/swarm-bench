@@ -197,7 +197,7 @@ def test_mas_guided_stops_on_round_with_no_accepted_patch(
     env = NetFlowEnv(seed=_SEED)
     script = _RoundScript(accept=False, patch=False)
     res = _run_scripted(monkeypatch, script, cap, _ledger(cap), env)
-    assert script.rounds == 1
+    assert script.rounds == 2
     assert res.status == "COMPLETED"
 
 
@@ -208,7 +208,7 @@ def test_mas_guided_stops_when_gate_rejects_every_patch(
     env = NetFlowEnv(seed=_SEED)
     script = _RoundScript(accept=False, patch=True)
     _run_scripted(monkeypatch, script, cap, _ledger(cap), env)
-    assert script.rounds == 1
+    assert script.rounds == 2
 
 
 # ------------------------------------------------------ (ii)/(iii) tool gate

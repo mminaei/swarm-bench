@@ -121,9 +121,9 @@ class CreditScheduler:
             st.total_usd_spent += max(0.0, float(out.usd_spent))
             st.total_solver_units_spent += max(0.0, float(out.solver_units_spent))
             st.rounds_allocated += 1
-            st.recent_rel_gains.append(float(out.rel_objective_gain))
             if out.gate_accepted:
                 st.consecutive_gate_rejections = 0
+                st.recent_rel_gains.append(float(out.rel_objective_gain))
             else:
                 st.consecutive_gate_rejections += 1
 
