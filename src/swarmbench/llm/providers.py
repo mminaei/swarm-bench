@@ -285,7 +285,10 @@ class LiveLLMClient(LLMClient):
         choices = raw.get("choices") or []
         if not choices:
             raise ProviderCallError("OpenAI response missing choices")
-        msg = choices[0].get("message") or {}
+        choice0 = choices[0]
+        raw_finish = choice0.get("finish_reason")
+        finish_reason = str(raw_finish) if raw_finish is not None else None
+        msg = choice0.get("message") or {}
         content = str(msg.get("content") or "")
         thinking_text = str(msg.get("reasoning_content") or "")
         tool_calls: list[ToolCall] = []
@@ -330,12 +333,15 @@ class LiveLLMClient(LLMClient):
             latency_s=latency_s,
             simulated_latency_s=latency_s,
             raw_provider_payload=raw,
+            finish_reason=finish_reason,
         )
 
     def _parse_anthropic(
         self, raw: dict[str, Any], request: LLMRequest, latency_s: float
     ) -> LLMResponse:
         blocks = raw.get("content") or []
+        raw_stop = raw.get("stop_reason")
+        finish_reason = str(raw_stop) if raw_stop is not None else None
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls: list[ToolCall] = []
@@ -386,6 +392,7 @@ class LiveLLMClient(LLMClient):
             latency_s=latency_s,
             simulated_latency_s=latency_s,
             raw_provider_payload=raw,
+            finish_reason=finish_reason,
         )
 
     def _parse_gemini(
@@ -394,7 +401,10 @@ class LiveLLMClient(LLMClient):
         cands = raw.get("candidates") or []
         if not cands:
             raise ProviderCallError("Gemini response missing candidates")
-        parts = (cands[0].get("content") or {}).get("parts") or []
+        cand0 = cands[0]
+        raw_finish = cand0.get("finishReason")
+        finish_reason = str(raw_finish) if raw_finish is not None else None
+        parts = (cand0.get("content") or {}).get("parts") or []
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls: list[ToolCall] = []
@@ -438,6 +448,7 @@ class LiveLLMClient(LLMClient):
             latency_s=latency_s,
             simulated_latency_s=latency_s,
             raw_provider_payload=raw,
+            finish_reason=finish_reason,
         )
 
     def _dispatch(self, request: LLMRequest, prompt_tokens: int) -> LLMResponse:

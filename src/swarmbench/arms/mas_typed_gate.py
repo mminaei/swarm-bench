@@ -51,6 +51,11 @@ _TYPED_GRADIENT_PRESENT_SUFFIX = (
     " (positive gradient = ascent on J), respecting static_bounds."
 )
 
+_TYPED_RECOVERY_NUDGE = (
+    "Your previous response returned no tool call. "
+    "Emit propose_patch or another available tool call now."
+)
+
 # Tools that only re-derive sensitivity the worker already holds when a gradient
 # is in context. Conditioned on gradient presence, never on arm name.
 _REDUNDANT_SENSITIVITY_TOOLS: frozenset[str] = frozenset({"run_forward", "run_coarse"})
@@ -142,31 +147,41 @@ def run_typed_worker_branch(
 
     proposed_patch: StatePatch | None = None
     cand_hash: str | None = None
+    recovery_substep = False
 
     try:
-        # Up to 2 substeps per round: acquire local sensitivity if missing, then propose typed patch
+        # Up to 2 substeps per round: acquire local sensitivity if missing (or recover
+        # once from an empty/truncated substep 0), then propose typed patch.
         for substep in range(2):
-            state_view = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
             header_dict: dict[str, Any] = {
                 "branch_id": branch.branch_id,
                 "round": round_idx,
                 "base_commit": base_commit,
                 "feedback": feedback if substep == 0 else None,
             }
-            turn_payload: dict[str, Any] = {
-                **header_dict,
-                **state_view,
-            }
-            if last_fwd is not None:
-                turn_payload["latest_forward"] = last_fwd
-            if last_adj is not None:
-                turn_payload["latest_adjoint"] = last_adj
-            if last_coarse_grad is not None and last_coarse_hash is not None:
-                turn_payload["directional_gradients"] = last_coarse_grad
-                turn_payload["state_hash"] = last_coarse_hash
+            if recovery_substep:
+                thread_messages.append(
+                    ChatMessage(role="user", content=_TYPED_RECOVERY_NUDGE)
+                )
+            else:
+                state_view = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
+                turn_payload: dict[str, Any] = {
+                    **header_dict,
+                    **state_view,
+                }
+                if last_fwd is not None:
+                    turn_payload["latest_forward"] = last_fwd
+                if last_adj is not None:
+                    turn_payload["latest_adjoint"] = last_adj
+                if last_coarse_grad is not None and last_coarse_hash is not None:
+                    turn_payload["directional_gradients"] = last_coarse_grad
+                    turn_payload["state_hash"] = last_coarse_hash
 
-            user_msg = ChatMessage(role="user", content=json.dumps(turn_payload, sort_keys=True))
-            thread_messages.append(user_msg)
+                user_msg = ChatMessage(
+                    role="user",
+                    content=json.dumps(turn_payload, sort_keys=True),
+                )
+                thread_messages.append(user_msg)
 
             # Gradient-gated tool access (Task 15): when sensitivity is already in
             # context, hide the redundant sensitivity tools for this turn and add a
@@ -188,8 +203,8 @@ def run_typed_worker_branch(
                 system_prompt=turn_system_prompt,
                 tool_schemas=turn_tool_schemas,
                 messages=tuple(thread_messages),
-                max_output_tokens=min(512, config.max_output_tokens),
-                max_thinking_tokens=min(256, config.max_thinking_tokens),
+                max_output_tokens=config.max_output_tokens,
+                max_thinking_tokens=0 if recovery_substep else config.max_thinking_tokens,
                 agent_id=agent_id,
                 branch_id=branch.branch_id,
                 role="worker",
@@ -206,6 +221,14 @@ def run_typed_worker_branch(
                 coordination_subtokens=min(header_toks + 48, req.max_output_tokens + header_toks),
             )
             sim_latency += resp.simulated_latency_s
+
+            is_empty_or_truncated = (not resp.tool_calls) and (
+                resp.finish_reason == "MAX_TOKENS" or not resp.content.strip()
+            )
+            if substep == 0 and is_empty_or_truncated:
+                recovery_substep = True
+                continue
+
             thread_messages.append(
                 ChatMessage(
                     role="assistant",
