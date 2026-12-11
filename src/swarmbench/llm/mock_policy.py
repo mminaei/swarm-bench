@@ -137,6 +137,9 @@ def _parse_engineering_context(request: LLMRequest) -> dict[str, Any]:
         "adjoint_state_hash": None,
         "coarse_grad": None,
         "coarse_state_hash": None,
+        "polyak_step": None,
+        "norm_ctrl": None,
+        "guidance_hash": None,
     }
     for msg in request.messages:
         for obj in _extract_json_dicts(msg.content):
@@ -173,6 +176,20 @@ def _parse_engineering_context(request: LLMRequest) -> dict[str, Any]:
             if isinstance(obj.get("directional_gradients"), dict):
                 ctx["coarse_grad"] = obj["directional_gradients"]
                 ctx["coarse_state_hash"] = obj.get("state_hash")
+            if isinstance(obj.get("polyak_calibration_step"), dict) and isinstance(
+                obj.get("normalized_control_gradient"), dict
+            ):
+                ctx["polyak_step"] = obj["polyak_calibration_step"]
+                ctx["norm_ctrl"] = obj["normalized_control_gradient"]
+                ctx["guidance_hash"] = obj.get("state_hash")
+            elif isinstance(obj.get("latest_adjoint"), dict):
+                adj_rs = obj["latest_adjoint"]
+                if isinstance(adj_rs.get("polyak_calibration_step"), dict) and isinstance(
+                    adj_rs.get("normalized_control_gradient"), dict
+                ):
+                    ctx["polyak_step"] = adj_rs["polyak_calibration_step"]
+                    ctx["norm_ctrl"] = adj_rs["normalized_control_gradient"]
+                    ctx["guidance_hash"] = adj_rs.get("state_hash")
     return ctx
 
 
@@ -425,8 +442,29 @@ class MockLLMClient(LLMClient):
 
         clutter = cap.context_clutter_penalty_per_10k * (prompt_tokens / 10_000.0)
         updates: dict[str, Any] = {}
+        has_role_sep = (
+            isinstance(ctx["polyak_step"], dict)
+            and isinstance(ctx["norm_ctrl"], dict)
+            and (len(ctx["polyak_step"]) > 0 or len(ctx["norm_ctrl"]) > 0)
+            and (ctx["guidance_hash"] is None or ctx["guidance_hash"] == cur_hash)
+        )
         if current_vals and ("apply_edit" in tool_names or "propose_patch" in tool_names):
-            if grad_map:
+            if has_role_sep:
+                p_step: dict[str, Any] = ctx["polyak_step"]
+                n_ctrl: dict[str, Any] = ctx["norm_ctrl"]
+                noise_std = cap.grad_step_noise_std * (1.0 + clutter)
+                for qk, cur_v in sorted(current_vals.items()):
+                    lo, hi = static_bounds.get(qk, (cur_v - 1.0, cur_v + 1.0))
+                    span = max(hi - lo, 1e-6)
+                    if qk.startswith("params."):
+                        step = float(p_step.get(qk, 0.0)) + 0.08 * span * rng.gauss(0.0, noise_std)
+                    else:
+                        step = 0.22 * span * (
+                            float(n_ctrl.get(qk, 0.0)) + rng.gauss(0.0, noise_std)
+                        )
+                    nxt = min(hi, max(lo, cur_v + step))
+                    updates[qk] = round(float(nxt), 6)
+            elif grad_map:
                 # Filter gradient entries to editable keys and compute scale-normalized ascent step
                 sub_g = {k: grad_map[k] for k in current_vals if k in grad_map}
                 max_g = max((abs(v) for v in sub_g.values()), default=0.0)
@@ -464,9 +502,13 @@ class MockLLMClient(LLMClient):
             args = {
                 "updates": updates,
                 "rationale": (
-                    "Gradient-guided continuous update."
-                    if grad_map
-                    else "Heuristic continuous update without gradient sensitivity."
+                    "Role-separated calibration and control update."
+                    if has_role_sep
+                    else (
+                        "Gradient-guided continuous update."
+                        if grad_map
+                        else "Heuristic continuous update without gradient sensitivity."
+                    )
                 ),
             }
             if edit_tool == "propose_patch":
@@ -490,6 +532,12 @@ class MockLLMClient(LLMClient):
                 name=edit_tool,
                 arguments=args,
             )
+            if has_role_sep:
+                return (
+                    f"Submitting {len(updates)} updates.",
+                    (tc,),
+                    "Role-separated step.",
+                )
             return (
                 f"Submitting {len(updates)} parameter/control updates.",
                 (tc,),

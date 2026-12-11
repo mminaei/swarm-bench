@@ -424,7 +424,8 @@ def test_mas_guided_t2_seed_104_medium_survives_round_0_and_passes_invariants(
     ]
     r0_records = [rec for rec in audit_records if "-r0-" in str(rec.get("patch_id", ""))]
     assert r0_records, "expected round-0 gate audit entries"
-    assert all(rec["accepted"] is False for rec in r0_records)
+    # Damped coarse Newton + Round-0 severity detection now repairs unit_scale_s3 on Round 0.
+    assert any(rec["accepted"] is True for rec in r0_records)
     assert len(audit_records) > len(r0_records), "run must survive past round 0"
     assert any(rec["accepted"] is True for rec in audit_records)
     assert len(commit_records) >= 2

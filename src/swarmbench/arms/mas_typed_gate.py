@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +26,9 @@ from swarmbench.arms.tools import (
     updates_dict_to_patch_ops,
 )
 from swarmbench.config import ArmName, BudgetCap
-from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
+from swarmbench.envs.base import EngineeringEnv, ForwardResult, SubproblemBranchSpec
 from swarmbench.gates.merge_gate import MergeGate
+from swarmbench.gates.protocols import ReplayEvalOutput, ReplayEvaluator
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.llm.client import LLMClient
@@ -500,6 +501,36 @@ def run_typed_worker_branch(
     )
 
 
+class _ForwardCachingEvaluator:
+    """ReplayEvaluator adapter that records billed MergeGate ForwardResults by state_hash."""
+
+    def __init__(self, env: EngineeringEnv, cache: dict[str, ForwardResult]) -> None:
+        self._env = env
+        self._cache = cache
+
+    def static_bounds(self) -> dict[str, tuple[float, float]]:
+        return self._env.static_bounds()
+
+    def evaluate_for_gate(
+        self,
+        state: ModelState,
+        ledger: BudgetLedger,
+        *,
+        agent_id: str,
+        branch_id: str,
+        role: str,
+    ) -> ReplayEvalOutput:
+        fwd = self._env.evaluate_forward(
+            state,
+            ledger,
+            agent_id=agent_id,
+            branch_id=branch_id,
+            role=role,
+        )
+        self._cache[fwd.state_hash] = fwd
+        return fwd.to_replay_eval()
+
+
 def commit_branch_proposals_deterministically(
     *,
     env: EngineeringEnv,
@@ -509,6 +540,8 @@ def commit_branch_proposals_deterministically(
     allow_dirty_merge: bool = False,
     known_metrics: dict[str, dict[str, float]] | None = None,
     verified_clean_hashes: set[str] | None = None,
+    known_forwards: dict[str, ForwardResult] | None = None,
+    on_commit: Callable[[str, str, ModelState, ModelState, bool], float | None] | None = None,
 ) -> tuple[dict[str, tuple[bool, dict[str, Any] | None, float, float]], bool]:
     """Submit proposed patches deterministically in branch order through scoped MergeGates.
     Returns per-branch (accepted, feedback, gate_su_spent, rel_gain) plus any_exhausted flag.
@@ -516,15 +549,20 @@ def commit_branch_proposals_deterministically(
     _ = allow_dirty_merge
     outcomes: dict[str, tuple[bool, dict[str, Any] | None, float, float]] = {}
     any_exhausted = False
-    clean_hashes: set[str] = set()
+    clean_hashes: set[str] = (
+        set(verified_clean_hashes) if verified_clean_hashes is not None else set()
+    )
     head_eval_cache: dict[str, Any] = {}
     metrics_by_hash = known_metrics if known_metrics is not None else {}
+    evaluator: ReplayEvaluator = (
+        _ForwardCachingEvaluator(env, known_forwards) if known_forwards is not None else env
+    )
 
     for prop, b_ledger in proposals:
         if prop.patch is None:
             outcomes[prop.branch_id] = (True, None, 0.0, 0.0)
             continue
-        gate = MergeGate(env, b_ledger, audit_path=audit_path)
+        gate = MergeGate(evaluator, b_ledger, audit_path=audit_path)
         gate._clean_state_hashes.update(clean_hashes)
         gate._head_eval_cache.update(head_eval_cache)
 
@@ -545,7 +583,9 @@ def commit_branch_proposals_deterministically(
             return dec
 
         su_before = b_ledger.snapshot().spent_solver_units
-        prev_head_hash = store.head_state().state_hash()
+        prev_head_state = store.head_state()
+        prev_head_hash = prev_head_state.state_hash()
+        is_disc_patch = proposal_commit_priority_bucket(prop.patch, prev_head_state) < 2
         outcome = store.commit(prop.patch, gate_fn=_gate_wrapper)
         gate_su = max(0.0, b_ledger.snapshot().spent_solver_units - su_before)
 
@@ -560,22 +600,34 @@ def commit_branch_proposals_deterministically(
                 c_hash = outcome.commit.state_hash
                 if captured_decision:
                     metrics_by_hash[c_hash] = dict(captured_decision)
-                prev_m = metrics_by_hash.get(prev_head_hash)
-                curr_m = metrics_by_hash.get(c_hash)
-                if prev_m is not None and curr_m is not None:
-                    old_j = float(prev_m.get("scalar_objective", 0.0))
-                    new_j = float(curr_m.get("scalar_objective", old_j))
-                    rel_j = (new_j - old_j) / max(abs(old_j), 1.0)
-                    old_m = float(prev_m.get("calibration_misfit", 0.0))
-                    new_m = float(curr_m.get("calibration_misfit", old_m))
-                    rel_cal = ((old_m - new_m) / old_m) if old_m > 1e-9 else 0.0
-                    old_o = float(prev_m.get("operating_objective", 0.0))
-                    new_o = float(curr_m.get("operating_objective", old_o))
-                    rel_opt = (new_o - old_o) / max(abs(old_o), 1.0)
-                    if new_m <= max(old_m * 1.05, old_m + 1e-4):
-                        rel_gain = max(rel_j, 0.25 * rel_cal, rel_opt)
-                    else:
-                        rel_gain = rel_j
+                custom_gain: float | None = None
+                if on_commit is not None:
+                    custom_gain = on_commit(
+                        prop.branch_id,
+                        outcome.commit.commit_id,
+                        prev_head_state,
+                        store.head_state(),
+                        is_disc_patch,
+                    )
+                if custom_gain is not None:
+                    rel_gain = custom_gain
+                else:
+                    prev_m = metrics_by_hash.get(prev_head_hash)
+                    curr_m = metrics_by_hash.get(c_hash)
+                    if prev_m is not None and curr_m is not None:
+                        old_j = float(prev_m.get("scalar_objective", 0.0))
+                        new_j = float(curr_m.get("scalar_objective", old_j))
+                        rel_j = (new_j - old_j) / max(abs(old_j), 1.0)
+                        old_m = float(prev_m.get("calibration_misfit", 0.0))
+                        new_m = float(curr_m.get("calibration_misfit", old_m))
+                        rel_cal = ((old_m - new_m) / max(old_m, 0.02)) if old_m > 1e-9 else 0.0
+                        old_o = float(prev_m.get("operating_objective", 0.0))
+                        new_o = float(curr_m.get("operating_objective", old_o))
+                        rel_opt = (new_o - old_o) / max(abs(old_o), 1.0)
+                        if new_m <= max(old_m * 1.05, old_m + 1e-4):
+                            rel_gain = max(rel_j, 0.25 * rel_cal, rel_opt)
+                        else:
+                            rel_gain = rel_j
             outcomes[prop.branch_id] = (True, None, gate_su, rel_gain)
         else:
             fb = _compact_feedback(outcome)
