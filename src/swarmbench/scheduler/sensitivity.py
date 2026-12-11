@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
 
@@ -13,6 +13,48 @@ from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.state.models import ModelState
+
+POLYAK_CALIBRATION_DAMPING: float = 0.70
+POLYAK_MAX_SPAN_FRACTION: float = 0.35
+
+
+def compute_role_separated_adjoint_guidance(
+    calibration_misfit: float,
+    grad_calibration_misfit: dict[str, float],
+    grad_operating_objective: dict[str, float],
+    static_bounds: dict[str, tuple[float, float]] | None = None,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute scale-free global Polyak calibration step (params.*) and normalized
+    control ascent gradient (controls.*) purely from observable adjoint quantities."""
+    gm = {k: float(v) for k, v in grad_calibration_misfit.items() if k.startswith("params.")}
+    norm_sq = sum(v * v for v in gm.values())
+    scale = (
+        (POLYAK_CALIBRATION_DAMPING * calibration_misfit / norm_sq)
+        if (calibration_misfit > 1e-12 and norm_sq > 1e-18)
+        else 0.0
+    )
+    polyak_step: dict[str, float] = {}
+    for k, v in sorted(gm.items()):
+        raw = -scale * v
+        if static_bounds is not None and k in static_bounds:
+            lo, hi = static_bounds[k]
+            span = max(hi - lo, 1e-6)
+            limit = POLYAK_MAX_SPAN_FRACTION * span
+            raw = max(-limit, min(limit, raw))
+        polyak_step[k] = round(float(raw), 6)
+
+    go = {k: float(v) for k, v in grad_operating_objective.items() if k.startswith("controls.")}
+    sgo: dict[str, float] = {}
+    for k, v in go.items():
+        if static_bounds is not None and k in static_bounds:
+            lo, hi = static_bounds[k]
+            span = max(hi - lo, 1e-6)
+        else:
+            span = 1.0
+        sgo[k] = span * v
+    denom = max(max((abs(v) for v in sgo.values()), default=0.0), 1e-12)
+    norm_ctrl = {k: round(float(sgo[k] / denom), 6) for k in sorted(go)}
+    return polyak_step, norm_ctrl
 
 
 class SensitivityTier(StrEnum):
@@ -34,6 +76,12 @@ class SensitivityReport:
     param_gradients: dict[str, float]
     solver_units_spent: float
     n_evaluations: int
+    calibration_misfit: float | None = None
+    operating_objective: float | None = None
+    grad_calibration_misfit: dict[str, float] = field(default_factory=dict)
+    grad_operating_objective: dict[str, float] = field(default_factory=dict)
+    polyak_calibration_step: dict[str, float] = field(default_factory=dict)
+    normalized_control_gradient: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +216,12 @@ class SensitivityEngine:
                 sq_sum += (scale * g) ** 2
             branch_norms[branch.branch_id] = math.sqrt(sq_sum) / math.sqrt(len(qkeys))
 
+        polyak_step, norm_ctrl = compute_role_separated_adjoint_guidance(
+            adj.forward.calibration_misfit,
+            adj.grad_calibration_misfit,
+            adj.grad_operating_objective,
+            bounds,
+        )
         return SensitivityReport(
             tier=SensitivityTier.TIER_1_ADJOINT,
             method="exact_adjoint",
@@ -176,6 +230,12 @@ class SensitivityEngine:
             param_gradients=dict(adj.grad_scalar_objective),
             solver_units_spent=su_spent,
             n_evaluations=1,
+            calibration_misfit=float(adj.forward.calibration_misfit),
+            operating_objective=float(adj.forward.operating_objective),
+            grad_calibration_misfit=dict(adj.grad_calibration_misfit),
+            grad_operating_objective=dict(adj.grad_operating_objective),
+            polyak_calibration_step=polyak_step,
+            normalized_control_gradient=norm_ctrl,
         )
 
     def _compute_tier2_coarse_fd(
