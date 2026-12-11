@@ -76,3 +76,14 @@ This file records any tension, ambiguity, or architectural clarification discove
      - **Gate S4 (`FAIL (SAS_WINS)`):** `(MAS-Guided-T1 - SAS)` mean = `+0.000` (`[+0.000, +0.000]`) at `MEDIUM`, `+0.000` (`[+0.000, +0.000]`) at `HIGH`, `-1.395` (`[-6.208, +2.022]`) at `LOW`; `MAS-Guided-T1` beats `MAS-Prose` at `MEDIUM` (`+39.000`) and ties at `HIGH` (`+0.000`). With full tool parity and KV-cache discounts in mock mode, continuous-context `SAS` matches or beats `MAS-Guided-T1`.
      - **Gate S5 (`FAIL (SAS_WINS)`):** `(MAS-Guided-T2 - SAS)` mean = `-6.287` (`MEDIUM`), `+2.801` (`HIGH`); `MAS-Guided-T2` vs `MAS-Prose` is `MARGINAL` (`+15.254` `MEDIUM`, `+12.622` `HIGH`).
 - **Track 1 (`ressim`) CLI default:** Default `--track` on `swarmbench gate` stays `"netflow"` so CI and `test_report_generation.py` complete in ~75s (`--track ressim` and `--track both` remain available on CLI and Python API).
+
+---
+
+## C7 — `MAS-Guided` Round Termination: No Spec Round Ceiling; `max_steps` Retained Only as Safety Backstop
+
+- **Spec Reference:** Section 3 (`BudgetLedger` hard `(max_usd, max_solver_units)` capsule) and Section 4.3 (Credit Scheduler converges/plateaus/terminates branches; `< 1%` gain over 2 rounds).
+- **Tension / Ambiguity:** The spec defines no `max_steps`, no `max_steps // 4`, and no fixed round count for any arm. Task 12 implemented `MASGuidedArm` with `max_rounds = max(1, config.max_steps // 4)` (= 10 at the default `max_steps=40`), which terminated the live seed-101 run (`runs/single_live_s101`) at 10 rounds with 76% of USD and 48% of SU unspent and status `COMPLETED`, even though branches remained active and budget remained. That ceiling is not spec text.
+- **Resolution (Applied in Task 15):**
+  1. Removed the `max_steps // 4` round cap in `src/swarmbench/arms/mas_guided.py`. The run now continues while `BudgetLedger` has USD and solver-unit budget remaining, at least one branch is not terminal (`CreditScheduler.active_branches()` non-empty), and the previous round produced at least one accepted patch — exactly the §3 budget + §4.3 scheduler termination the spec describes. `BudgetLedger` caps and `CreditScheduler` plateau/convergence/violation rules are unchanged.
+  2. Retained `config.max_steps` only as a total-rounds safety backstop (never exceed `config.max_steps` rounds) per Task 15 instruction, so a pathological accept-every-round run cannot loop unbounded. This backstop is a config-level safety bound not described in spec §3/§4.3 and is recorded here rather than substituted silently.
+  3. Change 2 (no redundant `run_forward`/`run_coarse` when `latest_adjoint` is already in context) needs no deviation: §4.3 already bills sensitivity centrally via `SensitivityEngine`, §6 tool parity is preserved because the constraint is gated on gradient presence in context (never on arm name), and workers without an injected gradient keep full tool access.

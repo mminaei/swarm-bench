@@ -102,12 +102,25 @@ class MASGuidedArm(ArmRunner):
         current_sens_report: SensitivityReport | None = None
         last_sens_head_hash: str | None = None
 
-        max_rounds = max(1, config.max_steps // 4)
+        # Budget-driven rounds (Task 15): continue while budget remains, at least
+        # one branch is active, and the previous round produced an accepted patch.
+        # Backstop: never exceed config.max_steps rounds total.
+        max_rounds_backstop = max(1, config.max_steps)
         status = "COMPLETED"
         allow_worker_adjoint = False
+        round_idx = 0
+        prev_round_had_accepted_patch = True
 
         try:
-            for round_idx in range(max_rounds):
+            while round_idx < max_rounds_backstop:
+                snap_loop = ledger.snapshot()
+                if snap_loop.remaining_usd <= 0.0 or snap_loop.remaining_solver_units <= 0.0:
+                    status = "BUDGET_EXHAUSTED"
+                    break
+                if not scheduler.active_branches():
+                    break
+                if round_idx > 0 and not prev_round_had_accepted_patch:
+                    break
                 head_rec = store.head()
                 head_state = store.head_state()
                 head_hash = head_state.state_hash()
@@ -237,6 +250,12 @@ class MASGuidedArm(ArmRunner):
                     _ = grant_by_bid[bid]
 
                 scheduler.record_round_outcomes(tuple(round_outcomes))
+                prev_round_had_accepted_patch = any(
+                    p.patch is not None
+                    and commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))[0]
+                    for p in proposals
+                )
+                round_idx += 1
                 if gate_exhausted or status == "BUDGET_EXHAUSTED":
                     status = "BUDGET_EXHAUSTED"
                     break
