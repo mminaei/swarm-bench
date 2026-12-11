@@ -31,14 +31,21 @@ _SAS_CORE_INSTRUCTIONS = (
     "locks, control modes), satisfy all physical conservation laws (mass balance residual < 1e-4, "
     "energy balance residual < 1e-4 when present, all-finite states, positive flow / no unphysical "
     "backflow, static parameter bounds strictly satisfied), minimize historical sensor calibration "
-    "misfit, and maximize net operating objective J = operating_objective - w_cal * misfit within "
-    "your fixed USD and solver-unit budget. Follow the disciplined workflow: (1) inspect initial "
-    "state parameters, controls, and discrete settings; (2) check SI units and physical control "
-    "modes against domain standards and issue apply_edit to repair any corrupted discrete flags "
-    "immediately; (3) invoke run_adjoint when available or run_coarse directional "
-    "finite-difference probes when exact adjoints are unavailable; (4) take physics-guided steps "
-    "inside static bounds; (5) verify with run_forward or run_adjoint before calling finish, and "
-    "call revert_local whenever an exploratory step degrades feasibility or conservation."
+    "misfit, and maximize net operating objective within your fixed USD and solver-unit budget. "
+    "Treat params.* and controls.* separately: params.* are physical model parameters that must be "
+    "calibrated to minimize calibration_misfit using polyak_calibration_step (new_val = "
+    "clamp(cur_val + polyak_calibration_step[k], lo, hi), or descend -grad_calibration_misfit; "
+    "never inflate params.* along grad_scalar_objective), while controls.* are operating decision "
+    "variables optimized to maximize operating_objective along +grad_operating_objective / "
+    "normalized_control_gradient (taking ~20%-25% static_bounds span steps and backing off if "
+    "dynamic bounds fail). Follow the disciplined workflow: (1) inspect initial state parameters, "
+    "controls, and discrete settings; (2) check SI units and physical control modes against domain "
+    "standards and issue apply_edit to repair any corrupted discrete flags immediately; (3) invoke "
+    "run_adjoint when available or run_coarse directional finite-difference probes when exact "
+    "adjoints are unavailable; (4) take physics-guided calibration (params.*) and operating "
+    "(controls.*) steps inside static bounds; (5) verify with run_forward or run_adjoint before "
+    "calling finish, and call revert_local whenever an exploratory step degrades feasibility or "
+    "conservation."
 )
 
 # Structured checklist keeps SAS above min_cacheable_prefix_tokens (1024) for Turn 2+ cache hits
@@ -90,22 +97,36 @@ class SASArm(ArmRunner):
 
         current_state: ModelState = env.initial_state()
         best_verified_state: ModelState | None = None
-        best_verified_obj: float = float("-inf")
+        best_verified_progress: float = float("-inf")
+        ref_misfit: float | None = None
+        ref_operating: float = 0.0
         last_verified_hash: str | None = None
         corrupted_commits = 0
 
         def _record_verification(state: ModelState, fwd: ForwardResult) -> None:
-            nonlocal best_verified_state, best_verified_obj, last_verified_hash
+            nonlocal best_verified_state, best_verified_progress
+            nonlocal ref_misfit, ref_operating, last_verified_hash
             last_verified_hash = state.state_hash()
-            if _is_verified_feasible(env, state, fwd) and (
-                best_verified_state is None or fwd.scalar_objective > best_verified_obj
-            ):
+            if not _is_verified_feasible(env, state, fwd):
+                return
+            if ref_misfit is None:
+                ref_misfit = fwd.calibration_misfit
+                ref_operating = fwd.operating_objective
+            if ref_misfit > 1e-9:
+                progress = ((ref_misfit - fwd.calibration_misfit) / ref_misfit) + 4.0 * (
+                    (fwd.operating_objective - ref_operating) / max(abs(ref_operating), 1.0)
+                )
+            else:
+                progress = fwd.scalar_objective
+            if best_verified_state is None or progress > best_verified_progress:
                 best_verified_state = state
-                best_verified_obj = fwd.scalar_objective
+                best_verified_progress = progress
 
         init_payload = toolbox.read_state_payload(current_state)
         init_payload["objective_note"] = (
-            "Repair discrete anomalies, satisfy conservation (< 1e-4), and maximize J."
+            "Repair discrete anomalies, satisfy conservation (< 1e-4), calibrate params.* to "
+            "minimize calibration_misfit (polyak_calibration_step / -grad_calibration_misfit), "
+            "and optimize controls.* to maximize operating_objective (+grad_operating_objective)."
         )
         messages: list[ChatMessage] = [
             ChatMessage(
@@ -184,7 +205,9 @@ class SASArm(ArmRunner):
                         sim_wall_time_s += adj.wall_time_s
                         _record_verification(current_state, adj.forward)
                         tool_out = {
-                            "latest_adjoint": adjoint_to_compact_dict(adj),
+                            "latest_adjoint": adjoint_to_compact_dict(
+                                adj, static_bounds=env.static_bounds()
+                            ),
                             "latest_forward": forward_to_compact_dict(adj.forward),
                             **toolbox.read_state_payload(current_state),
                         }

@@ -157,6 +157,11 @@ class MASGuidedArm(ArmRunner):
                     current_sens_report is None
                     or (last_round_had_discrete_commit and head_hash != last_sens_head_hash)
                     or (
+                        self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT
+                        and head_hash != last_sens_head_hash
+                        and snap_loop.remaining_solver_units >= 15.0
+                    )
+                    or (
                         round_idx % self._recompute_interval == 0
                         and head_hash != last_sens_head_hash
                     )
@@ -230,6 +235,7 @@ class MASGuidedArm(ArmRunner):
                             thread_messages=thread_histories[g.branch_id],
                             allow_adjoint_tool=allow_worker_adjoint,
                             injected_grad=grad_slice,
+                            injected_report=current_sens_report,
                             feedback=feedback_by_branch[g.branch_id],
                         )
                         for g in alloc.grants

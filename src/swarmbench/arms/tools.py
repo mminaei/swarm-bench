@@ -13,6 +13,11 @@ from swarmbench.envs.base import (
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.llm.models import ToolSchema
+from swarmbench.scheduler.sensitivity import (
+    POLYAK_CALIBRATION_DAMPING,
+    POLYAK_MAX_SPAN_FRACTION,
+    compute_role_separated_adjoint_guidance,
+)
 from swarmbench.state.diff import apply_patch_pure
 from swarmbench.state.models import ModelState, PatchOp, PatchOpKind, StatePatch
 
@@ -290,7 +295,17 @@ def forward_to_compact_dict(fwd: ForwardResult) -> dict[str, Any]:
     }
 
 
-def adjoint_to_compact_dict(adj: AdjointResult) -> dict[str, Any]:
+def adjoint_to_compact_dict(
+    adj: AdjointResult,
+    *,
+    static_bounds: dict[str, tuple[float, float]] | None = None,
+) -> dict[str, Any]:
+    polyak_step, norm_ctrl = compute_role_separated_adjoint_guidance(
+        adj.forward.calibration_misfit,
+        adj.grad_calibration_misfit,
+        adj.grad_operating_objective,
+        static_bounds,
+    )
     return {
         "state_hash": adj.forward.state_hash,
         "forward": forward_to_compact_dict(adj.forward),
@@ -303,7 +318,16 @@ def adjoint_to_compact_dict(adj: AdjointResult) -> dict[str, Any]:
         "grad_operating_objective": {
             k: round(float(v), 6) for k, v in sorted(adj.grad_operating_objective.items())
         },
+        "polyak_calibration_step": polyak_step,
+        "normalized_control_gradient": norm_ctrl,
     }
+
+
+__all_reexports__ = (
+    POLYAK_CALIBRATION_DAMPING,
+    POLYAK_MAX_SPAN_FRACTION,
+    compute_role_separated_adjoint_guidance,
+)
 
 
 class EnvToolBox:

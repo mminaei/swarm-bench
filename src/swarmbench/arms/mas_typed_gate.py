@@ -34,6 +34,7 @@ from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import ChatMessage, LLMRequest
 from swarmbench.llm.providers import is_gemini_mandatory_thinking_model
 from swarmbench.llm.tokenizer import tokenize_deterministic
+from swarmbench.scheduler.sensitivity import SensitivityReport
 from swarmbench.state.models import ModelState, PatchOpKind, StatePatch
 from swarmbench.state.store import CommitOutcome, TypedStateStore
 
@@ -42,16 +43,17 @@ GEMINI3_RECOVERY_THINKING_HEADROOM: int = 1024
 _TYPED_WORKER_SYS_PROMPT = (
     "You own only your assigned branch keys over an MVCC store. Repair discrete faults "
     "(unit_scale='1.0', check_valve=1, heater_polarity=1, legacy_alias_lock=False), "
-    "satisfy conservation (<1e-4), and maximize scalar_objective J (positive gradients = ascent). "
-    "Emit flat qualified keys in propose_patch. Never invent unverified claim_metrics."
+    "keep conservation (<1e-4), calibrate params.* via polyak_calibration_step, and "
+    "optimize controls.* along +grad_operating_objective. Never invent claim_metrics."
 )
 
 _TYPED_GRADIENT_PRESENT_SUFFIX = (
-    " You already have an injected gradient in latest_adjoint.grad_scalar_objective"
-    " (or directional_gradients) for your branch keys. Do NOT call run_forward or"
-    " run_coarse to obtain sensitivity information. Emit propose_patch directly from"
-    " the gradient you already have: move each continuous key along its gradient"
-    " (positive gradient = ascent on J), respecting static_bounds."
+    " You already have injected sensitivity in latest_adjoint (or directional_gradients) for your "
+    "branch keys. Do NOT call run_forward, run_coarse, or finish. Emit propose_patch directly: "
+    "for params.*, apply polyak_calibration_step (clamped to static_bounds) to minimize "
+    "calibration_misfit; for controls.*, take a meaningful ascent step (~20%-25% of static_bounds "
+    "span * normalized_control_gradient, clamped to static_bounds, halving step size if feedback "
+    "reports INVARIANT_PHYSICAL_BOUNDS) to maximize operating_objective."
 )
 
 _TYPED_RECOVERY_NUDGE = (
@@ -59,9 +61,10 @@ _TYPED_RECOVERY_NUDGE = (
     "Emit propose_patch or another available tool call now."
 )
 
-# Tools that only re-derive sensitivity the worker already holds when a gradient
-# is in context. Conditioned on gradient presence, never on arm name.
-_REDUNDANT_SENSITIVITY_TOOLS: frozenset[str] = frozenset({"run_forward", "run_coarse"})
+# Tools that only re-derive sensitivity the worker already holds (or terminate a
+# funded branch turn without proposing a patch) when a gradient is in context.
+# Conditioned on gradient presence, never on arm name.
+_REDUNDANT_SENSITIVITY_TOOLS: frozenset[str] = frozenset({"run_forward", "run_coarse", "finish"})
 
 
 def _has_gradient_in_context(
@@ -131,6 +134,7 @@ def run_typed_worker_branch(
     thread_messages: list[ChatMessage],
     allow_adjoint_tool: bool,
     injected_grad: dict[str, float] | None = None,
+    injected_report: SensitivityReport | None = None,
     feedback: dict[str, Any] | None = None,
 ) -> BranchProposalResult:
     """Execute one branch worker turn inside its scoped ledger, returning a typed StatePatch."""
@@ -154,13 +158,50 @@ def run_typed_worker_branch(
     last_coarse_grad: dict[str, float] | None = None
     last_coarse_hash: str | None = None
 
-    if injected_grad:
-        branch_grad = {k: round(float(v), 6) for k, v in injected_grad.items() if k in allowed_keys}
+    grad_source = (
+        injected_report.param_gradients
+        if (injected_report is not None and injected_report.param_gradients)
+        else injected_grad
+    )
+    if grad_source:
+        branch_grad = {k: round(float(v), 6) for k, v in grad_source.items() if k in allowed_keys}
         if branch_grad:
             last_adj = {
                 "state_hash": base_state.state_hash(),
                 "grad_scalar_objective": branch_grad,
             }
+            if injected_report is not None and (
+                injected_report.polyak_calibration_step
+                or injected_report.normalized_control_gradient
+            ):
+                if injected_report.calibration_misfit is not None:
+                    last_adj["calibration_misfit"] = round(
+                        float(injected_report.calibration_misfit), 6
+                    )
+                if injected_report.operating_objective is not None:
+                    last_adj["operating_objective"] = round(
+                        float(injected_report.operating_objective), 6
+                    )
+                last_adj["grad_calibration_misfit"] = {
+                    k: round(float(v), 6)
+                    for k, v in sorted(injected_report.grad_calibration_misfit.items())
+                    if k in allowed_keys
+                }
+                last_adj["grad_operating_objective"] = {
+                    k: round(float(v), 6)
+                    for k, v in sorted(injected_report.grad_operating_objective.items())
+                    if k in allowed_keys
+                }
+                last_adj["polyak_calibration_step"] = {
+                    k: round(float(v), 6)
+                    for k, v in sorted(injected_report.polyak_calibration_step.items())
+                    if k in allowed_keys
+                }
+                last_adj["normalized_control_gradient"] = {
+                    k: round(float(v), 6)
+                    for k, v in sorted(injected_report.normalized_control_gradient.items())
+                    if k in allowed_keys
+                }
 
     proposed_patch: StatePatch | None = None
     cand_hash: str | None = None
@@ -361,7 +402,7 @@ def run_typed_worker_branch(
                 adj = toolbox.run_adjoint(local_state)
                 sim_latency += adj.wall_time_s
                 last_fwd = forward_to_compact_dict(adj.forward)
-                last_adj = adjoint_to_compact_dict(adj)
+                last_adj = adjoint_to_compact_dict(adj, static_bounds=env.static_bounds())
                 tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
             elif tc.name == "run_coarse":
                 if _has_gradient_in_context(last_adj, last_coarse_grad):
@@ -519,7 +560,17 @@ def commit_branch_proposals_deterministically(
                 if prev_m is not None and curr_m is not None:
                     old_j = float(prev_m.get("scalar_objective", 0.0))
                     new_j = float(curr_m.get("scalar_objective", old_j))
-                    rel_gain = (new_j - old_j) / max(abs(old_j), 1.0)
+                    rel_j = (new_j - old_j) / max(abs(old_j), 1.0)
+                    old_m = float(prev_m.get("calibration_misfit", 0.0))
+                    new_m = float(curr_m.get("calibration_misfit", old_m))
+                    rel_cal = ((old_m - new_m) / old_m) if old_m > 1e-9 else 0.0
+                    old_o = float(prev_m.get("operating_objective", 0.0))
+                    new_o = float(curr_m.get("operating_objective", old_o))
+                    rel_opt = (new_o - old_o) / max(abs(old_o), 1.0)
+                    if new_m <= max(old_m * 1.05, old_m + 1e-4):
+                        rel_gain = max(rel_j, 0.25 * rel_cal, rel_opt)
+                    else:
+                        rel_gain = rel_j
             outcomes[prop.branch_id] = (True, None, gate_su, rel_gain)
         else:
             fb = _compact_feedback(outcome)
@@ -609,13 +660,7 @@ class MASTypedGateArm(ArmRunner):
             if any(p.exhausted for p in proposals):
                 status = "BUDGET_EXHAUSTED"
 
-            ordered_proposals = sorted(
-                proposals,
-                key=lambda p: (
-                    proposal_commit_priority_bucket(p.patch, head_state),
-                    p.branch_id,
-                ),
-            )
+            ordered_proposals = sorted(proposals, key=lambda p: p.branch_id)
             paired = [(p, branch_ledgers[p.branch_id]) for p in ordered_proposals]
             commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(
                 env=env,
