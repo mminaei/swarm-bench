@@ -255,7 +255,7 @@ class LiveLLMClient(LLMClient):
                 "temperature": request.temperature,
                 "maxOutputTokens": request.max_output_tokens + request.max_thinking_tokens,
             }
-            if request.max_thinking_tokens > 0:
+            if request.max_thinking_tokens >= 0:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": request.max_thinking_tokens}
             payload = {
                 "systemInstruction": {"parts": [{"text": request.system_prompt}]},
