@@ -59,6 +59,22 @@ _CHECKLIST_CLAUSES = "\n".join(
 SAS_SYSTEM_PROMPT = f"{_SAS_CORE_INSTRUCTIONS}\n\n{_CHECKLIST_CLAUSES}"
 
 
+def observable_progress_score(
+    calibration_misfit: float,
+    operating_objective: float,
+    scalar_objective: float,
+    *,
+    ref_misfit: float,
+    ref_operating: float,
+) -> float:
+    """Dimensionless observable calibration + operating progress relative to a reference state."""
+    if ref_misfit > 1e-9:
+        return ((ref_misfit - calibration_misfit) / ref_misfit) + 4.0 * (
+            (operating_objective - ref_operating) / max(abs(ref_operating), 1.0)
+        )
+    return scalar_objective
+
+
 def _is_verified_feasible(env: EngineeringEnv, state: ModelState, fwd: ForwardResult) -> bool:
     if not fwd.all_finite or not fwd.dynamic_bounds_ok:
         return False
@@ -112,12 +128,13 @@ class SASArm(ArmRunner):
             if ref_misfit is None:
                 ref_misfit = fwd.calibration_misfit
                 ref_operating = fwd.operating_objective
-            if ref_misfit > 1e-9:
-                progress = ((ref_misfit - fwd.calibration_misfit) / ref_misfit) + 4.0 * (
-                    (fwd.operating_objective - ref_operating) / max(abs(ref_operating), 1.0)
-                )
-            else:
-                progress = fwd.scalar_objective
+            progress = observable_progress_score(
+                fwd.calibration_misfit,
+                fwd.operating_objective,
+                fwd.scalar_objective,
+                ref_misfit=ref_misfit,
+                ref_operating=ref_operating,
+            )
             if best_verified_state is None or progress > best_verified_progress:
                 best_verified_state = state
                 best_verified_progress = progress
@@ -206,7 +223,9 @@ class SASArm(ArmRunner):
                         _record_verification(current_state, adj.forward)
                         tool_out = {
                             "latest_adjoint": adjoint_to_compact_dict(
-                                adj, static_bounds=env.static_bounds()
+                                adj,
+                                static_bounds=env.static_bounds(),
+                                state=current_state,
                             ),
                             "latest_forward": forward_to_compact_dict(adj.forward),
                             **toolbox.read_state_payload(current_state),

@@ -9,7 +9,7 @@ import numpy as np
 from scipy.stats import qmc
 
 from swarmbench.config import SOLVER_UNIT_COARSE
-from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
+from swarmbench.envs.base import EngineeringEnv, ForwardResult, SubproblemBranchSpec
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.state.models import ModelState
@@ -23,9 +23,13 @@ def compute_role_separated_adjoint_guidance(
     grad_calibration_misfit: dict[str, float],
     grad_operating_objective: dict[str, float],
     static_bounds: dict[str, tuple[float, float]] | None = None,
+    state: ModelState | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Compute scale-free global Polyak calibration step (params.*) and normalized
-    control ascent gradient (controls.*) purely from observable adjoint quantities."""
+    control ascent gradient (controls.*) purely from observable adjoint quantities.
+
+    When `state` and `static_bounds` are provided, applies box-headroom projection so
+    variables pinned at an active bound have zero projected ascent/step."""
     gm = {k: float(v) for k, v in grad_calibration_misfit.items() if k.startswith("params.")}
     norm_sq = sum(v * v for v in gm.values())
     scale = (
@@ -41,6 +45,11 @@ def compute_role_separated_adjoint_guidance(
             span = max(hi - lo, 1e-6)
             limit = POLYAK_MAX_SPAN_FRACTION * span
             raw = max(-limit, min(limit, raw))
+            if state is not None:
+                cur_p = state.params.get(k.split(".", 1)[1])
+                if cur_p is not None:
+                    cur_f = float(cur_p)
+                    raw = max(lo, min(hi, cur_f + raw)) - cur_f
         polyak_step[k] = round(float(raw), 6)
 
     go = {k: float(v) for k, v in grad_operating_objective.items() if k.startswith("controls.")}
@@ -48,10 +57,18 @@ def compute_role_separated_adjoint_guidance(
     for k, v in go.items():
         if static_bounds is not None and k in static_bounds:
             lo, hi = static_bounds[k]
-            span = max(hi - lo, 1e-6)
+            if state is not None:
+                cur_c = state.controls.get(k.split(".", 1)[1])
+                if cur_c is not None:
+                    cur_f = float(cur_c)
+                    weight = max(0.0, hi - cur_f) if v >= 0.0 else max(0.0, cur_f - lo)
+                else:
+                    weight = max(hi - lo, 1e-6)
+            else:
+                weight = max(hi - lo, 1e-6)
         else:
-            span = 1.0
-        sgo[k] = span * v
+            weight = 1.0
+        sgo[k] = weight * v
     denom = max(max((abs(v) for v in sgo.values()), default=0.0), 1e-12)
     norm_ctrl = {k: round(float(sgo[k] / denom), 6) for k in sorted(go)}
     return polyak_step, norm_ctrl
@@ -82,6 +99,9 @@ class SensitivityReport:
     grad_operating_objective: dict[str, float] = field(default_factory=dict)
     polyak_calibration_step: dict[str, float] = field(default_factory=dict)
     normalized_control_gradient: dict[str, float] = field(default_factory=dict)
+    forward: ForwardResult | None = None
+    task_branch_norms: dict[str, float] = field(default_factory=dict)
+    task_branch_weights: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +241,40 @@ class SensitivityEngine:
             adj.grad_calibration_misfit,
             adj.grad_operating_objective,
             bounds,
+            state=state,
         )
+        m_val = float(adj.forward.calibration_misfit)
+        o_val = float(adj.forward.operating_objective)
+        task_branch_norms: dict[str, float] = {}
+        for branch in env.branches():
+            qkeys = _branch_qualified_keys(branch)
+            if not qkeys:
+                task_branch_norms[branch.branch_id] = 0.0
+                continue
+            sq_task = 0.0
+            for qk in qkeys:
+                lo, hi = bounds.get(qk, (0.0, 1.0))
+                if qk.startswith("params."):
+                    eff_step = polyak_step.get(qk, 0.0)
+                    gm_val = float(adj.grad_calibration_misfit.get(qk, 0.0))
+                    r_cal = (
+                        (max(0.0, -eff_step * gm_val) / max(m_val, 1e-9))
+                        if m_val > 1e-12
+                        else 0.0
+                    )
+                    sq_task += r_cal * r_cal
+                else:
+                    cur_c = state.controls.get(qk.split(".", 1)[1])
+                    go_val = float(adj.grad_operating_objective.get(qk, 0.0))
+                    if cur_c is not None:
+                        cur_f = float(cur_c)
+                        headroom = max(0.0, hi - cur_f) if go_val >= 0.0 else max(0.0, cur_f - lo)
+                    else:
+                        headroom = max(hi - lo, 1e-6)
+                    r_opt = (headroom * abs(go_val)) / max(abs(o_val), 1.0)
+                    sq_task += r_opt * r_opt
+            task_branch_norms[branch.branch_id] = math.sqrt(sq_task) / math.sqrt(len(qkeys))
+
         return SensitivityReport(
             tier=SensitivityTier.TIER_1_ADJOINT,
             method="exact_adjoint",
@@ -230,12 +283,15 @@ class SensitivityEngine:
             param_gradients=dict(adj.grad_scalar_objective),
             solver_units_spent=su_spent,
             n_evaluations=1,
-            calibration_misfit=float(adj.forward.calibration_misfit),
-            operating_objective=float(adj.forward.operating_objective),
+            calibration_misfit=m_val,
+            operating_objective=o_val,
             grad_calibration_misfit=dict(adj.grad_calibration_misfit),
             grad_operating_objective=dict(adj.grad_operating_objective),
             polyak_calibration_step=polyak_step,
             normalized_control_gradient=norm_ctrl,
+            forward=adj.forward,
+            task_branch_norms=task_branch_norms,
+            task_branch_weights=_normalize_branch_weights(task_branch_norms),
         )
 
     def _compute_tier2_coarse_fd(
