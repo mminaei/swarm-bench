@@ -20,14 +20,16 @@ from swarmbench.arms.mas_typed_gate import (
 )
 from swarmbench.arms.sas import observable_progress_score
 from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName, BudgetCap
-from swarmbench.envs.base import AdjointDisabledError, EngineeringEnv
+from swarmbench.envs.base import AdjointDisabledError, EngineeringEnv, ForwardResult
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import ChatMessage
 from swarmbench.scheduler.credit import (
     BranchRoundOutcome,
+    BranchStatus,
     CreditScheduler,
+    RoundAllocation,
     SchedulerConfig,
 )
 from swarmbench.scheduler.sensitivity import (
@@ -35,8 +37,9 @@ from swarmbench.scheduler.sensitivity import (
     SensitivityReport,
     SensitivityTier,
     Tier2Method,
+    reproject_sensitivity_report,
 )
-from swarmbench.state.models import PatchOpKind
+from swarmbench.state.models import ModelState, PatchOpKind
 from swarmbench.state.store import TypedStateStore
 
 # Spec §4.3 plateau window: consecutive rounds with zero accepted patches
@@ -67,11 +70,13 @@ class MASGuidedArm(ArmRunner):
     ) -> None:
         self._sensitivity_tier = sensitivity_tier
         self._tier2_method = tier2_method
+        self._has_custom_scheduler_config = scheduler_config is not None
         self._scheduler_config = (
             scheduler_config
             if scheduler_config is not None
             else SchedulerConfig(
-                sharpening_beta=2.5,
+                sharpening_beta=2.75,
+                min_branch_solver_grant=5.0,
                 min_branch_usd_grant=0.015,
                 plateau_rel_gain_tol=0.002,
             )
@@ -117,10 +122,16 @@ class MASGuidedArm(ArmRunner):
         thread_histories: dict[str, list[ChatMessage]] = {bid: [] for bid in branch_ids}
         feedback_by_branch: dict[str, dict[str, Any] | None] = {bid: None for bid in branch_ids}
         known_metrics: dict[str, dict[str, float]] = {}
+        known_forwards: dict[str, ForwardResult] = {}
         verified_clean_hashes: set[str] = set()
-        initial_sens_report: SensitivityReport | None = None
+        base_sens_report: SensitivityReport | None = None
+        base_sens_state: ModelState | None = None
         current_sens_report: SensitivityReport | None = None
         last_sens_head_hash: str | None = None
+        last_sens_round = -10
+        init_sched_sens: dict[str, float] = {}
+        clean_baseline_latched = False
+        init_clean_weights: dict[str, float] = {}
 
         # Budget-driven rounds (Task 15): continue while budget remains and at
         # least one branch is active, stopping early for no progress only when
@@ -131,10 +142,107 @@ class MASGuidedArm(ArmRunner):
         status = "COMPLETED"
         allow_worker_adjoint = False
         round_idx = 0
+        clean_plant_rounds = 0
+        clean_rounds_by_branch: dict[str, int] = {bid: 0 for bid in branch_ids}
         funded_branches: set[str] = set()
         consecutive_no_accept_rounds = 0
         last_round_had_discrete_commit = False
         pending_first_rejection_retry: set[str] = set()
+
+        # Zero-severity-latched clean frontier tracking (0.0 SU MVCC best-commit selection).
+        ref_m: float | None = None
+        ref_o: float = 0.0
+        ref_is_zero_sev = False
+        best_commit_id: str | None = None
+        best_progress: float = float("-inf")
+        best_m: float | None = None
+
+        def _prog(mv: float, ov: float, jv: float) -> float:
+            return observable_progress_score(
+                mv,
+                ov,
+                jv,
+                ref_misfit=min(max(ref_m or mv, 1e-6), 0.030),
+                ref_operating=ref_o,
+            )
+
+        def _is_fwd_clean(fwd: ForwardResult) -> bool:
+            return (
+                fwd.all_finite
+                and fwd.dynamic_bounds_ok
+                and fwd.mass_residual < CONSERVATION_RESIDUAL_TOL
+                and (fwd.energy_residual is None or fwd.energy_residual < CONSERVATION_RESIDUAL_TOL)
+            )
+
+        def _record_fwd(st: ModelState, fwd: ForwardResult) -> dict[str, float]:
+            sh = fwd.state_hash
+            known_forwards[sh] = fwd
+            known_metrics[sh] = {
+                "scalar_objective": fwd.scalar_objective,
+                "calibration_misfit": fwd.calibration_misfit,
+                "operating_objective": fwd.operating_objective,
+            }
+            if _is_fwd_clean(fwd):
+                verified_clean_hashes.add(sh)
+            return env.branch_invariant_severity(st, fwd)
+
+        def _update_best_from_commit(cid: str, st: ModelState) -> None:
+            nonlocal ref_m, ref_o, ref_is_zero_sev, best_commit_id, best_progress, best_m
+            sh = st.state_hash()
+            if sh not in verified_clean_hashes or sh not in known_metrics:
+                return
+            mm = known_metrics[sh]
+            mv = float(mm["calibration_misfit"])
+            ov = float(mm["operating_objective"])
+            jv = float(mm["scalar_objective"])
+            fwd_obj = known_forwards.get(sh)
+            zero_sev = (
+                sum(env.branch_invariant_severity(st, fwd_obj).values()) == 0.0
+                if fwd_obj is not None
+                else False
+            )
+            if ref_m is None or (zero_sev and not ref_is_zero_sev):
+                ref_m = mv
+                ref_o = ov
+                ref_is_zero_sev = zero_sev
+                best_commit_id = None
+                best_progress = float("-inf")
+                for rec in store.history("main"):
+                    if (
+                        rec.state_hash not in verified_clean_hashes
+                        or rec.state_hash not in known_metrics
+                    ):
+                        continue
+                    rm = known_metrics[rec.state_hash]
+                    r_fwd = known_forwards.get(rec.state_hash)
+                    if (
+                        zero_sev
+                        and r_fwd is not None
+                        and sum(
+                            env.branch_invariant_severity(
+                                store.get_state(rec.commit_id), r_fwd
+                            ).values()
+                        )
+                        > 0.0
+                    ):
+                        continue
+                    p_r = _prog(
+                        float(rm["calibration_misfit"]),
+                        float(rm["operating_objective"]),
+                        float(rm["scalar_objective"]),
+                    )
+                    if best_commit_id is None or p_r >= best_progress:
+                        best_commit_id = rec.commit_id
+                        best_progress = p_r
+                        best_m = float(rm["calibration_misfit"])
+                return
+            if ref_is_zero_sev and not zero_sev:
+                return
+            p_val = _prog(mv, ov, jv)
+            if best_commit_id is None or p_val >= best_progress:
+                best_commit_id = cid
+                best_progress = p_val
+                best_m = mv
 
         try:
             while round_idx < max_rounds_backstop:
@@ -155,84 +263,204 @@ class MASGuidedArm(ArmRunner):
                 head_state = store.head_state()
                 head_hash = head_state.state_hash()
 
-                # Compute or refresh sensitivity & observable branch severity
+                fwd_known = known_forwards.get(head_hash)
+                if (
+                    fwd_known is None
+                    and round_idx == 0
+                    and self._sensitivity_tier == SensitivityTier.TIER_2_BLACKBOX
+                    and snap_loop.remaining_solver_units >= 2.25
+                ):
+                    fwd_known = env.evaluate_forward(
+                        head_state,
+                        ledger,
+                        agent_id="scheduler",
+                        branch_id="global",
+                        role="scheduler",
+                    )
+                    sim_wall_time_s += fwd_known.wall_time_s
+                    _record_fwd(head_state, fwd_known)
+
+                cur_inv_sev: dict[str, float] = (
+                    env.branch_invariant_severity(head_state, fwd_known)
+                    if fwd_known is not None
+                    else {bid: 0.0 for bid in branch_ids}
+                )
+                cur_zero_sev = (
+                    fwd_known is not None and max(cur_inv_sev.values(), default=0.0) == 0.0
+                )
+
+                # Refresh sensitivity on cadence, clean-plant transition, or discrete repair;
+                # otherwise apply 0.0 SU algebraic reprojection onto head_state.
+                eff_interval = (
+                    (
+                        1
+                        if (clean_plant_rounds < 5 or snap_loop.remaining_solver_units > 60.0)
+                        else max(2, self._recompute_interval - 1)
+                    )
+                    if self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT
+                    else max(2, self._recompute_interval - 1)
+                )
+                is_tight_t2 = (
+                    self._sensitivity_tier == SensitivityTier.TIER_2_BLACKBOX
+                    and snap_loop.remaining_solver_units < 20.0
+                )
+                disc_trigger = (
+                    last_round_had_discrete_commit
+                    and head_hash != last_sens_head_hash
+                    and (cur_zero_sev or not is_tight_t2)
+                )
                 need_sens = (
-                    current_sens_report is None
-                    or (last_round_had_discrete_commit and head_hash != last_sens_head_hash)
+                    base_sens_report is None
+                    or disc_trigger
                     or (
-                        self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT
+                        cur_zero_sev
+                        and not clean_baseline_latched
                         and head_hash != last_sens_head_hash
-                        and snap_loop.remaining_solver_units >= 15.0
                     )
                     or (
-                        round_idx % self._recompute_interval == 0
+                        (round_idx - last_sens_round) >= eff_interval
                         and head_hash != last_sens_head_hash
                     )
                 )
+                fresh_sens_this_round = False
                 if need_sens:
                     rem_su = ledger.snapshot().remaining_solver_units
                     sens_cost = (
                         1.5 if self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT else 0.5
                     )
-                    if rem_su >= sens_cost or current_sens_report is None:
-                        current_sens_report = sens_engine.compute(
+                    if rem_su >= sens_cost or base_sens_report is None:
+                        fine_m = fwd_known.calibration_misfit if fwd_known is not None else None
+                        base_sens_report = sens_engine.compute(
                             env,
                             head_state,
                             ledger,
                             agent_id="sensitivity_engine",
                             branch_id="global",
+                            known_fine_misfit=fine_m,
+                            ref_misfit=ref_m,
                         )
+                        base_sens_state = head_state
+                        current_sens_report = base_sens_report
                         last_sens_head_hash = head_hash
-                        if initial_sens_report is None:
-                            initial_sens_report = current_sens_report
-
-                        inv_sev: dict[str, float] = {bid: 0.0 for bid in branch_ids}
-                        fwd0 = (
-                            current_sens_report.forward
-                            if (
-                                current_sens_report.forward is not None
-                                and current_sens_report.forward.state_hash == head_hash
-                            )
-                            else None
-                        )
-                        if fwd0 is None and ledger.snapshot().remaining_solver_units >= 2.25:
-                            fwd0 = env.evaluate_forward(
+                        last_sens_round = round_idx
+                        fresh_sens_this_round = True
+                        if (
+                            base_sens_report.forward is not None
+                            and base_sens_report.forward.state_hash == head_hash
+                        ):
+                            fwd_known = base_sens_report.forward
+                            cur_inv_sev = _record_fwd(head_state, fwd_known)
+                            cur_zero_sev = max(cur_inv_sev.values(), default=0.0) == 0.0
+                        if (
+                            fwd_known is None
+                            and round_idx == 0
+                            and ledger.snapshot().remaining_solver_units >= 2.25
+                        ):
+                            fwd_known = env.evaluate_forward(
                                 head_state,
                                 ledger,
                                 agent_id="scheduler",
                                 branch_id="global",
                                 role="scheduler",
                             )
-                            sim_wall_time_s += fwd0.wall_time_s
-                        if fwd0 is not None:
-                            known_metrics[head_hash] = {
-                                "scalar_objective": fwd0.scalar_objective,
-                                "calibration_misfit": fwd0.calibration_misfit,
-                                "operating_objective": fwd0.operating_objective,
-                            }
-                            if (
-                                fwd0.all_finite
-                                and fwd0.dynamic_bounds_ok
-                                and fwd0.mass_residual < CONSERVATION_RESIDUAL_TOL
-                                and (
-                                    fwd0.energy_residual is None
-                                    or fwd0.energy_residual < CONSERVATION_RESIDUAL_TOL
-                                )
-                            ):
-                                verified_clean_hashes.add(head_hash)
-                            inv_sev = env.branch_invariant_severity(head_state, fwd0)
-                        sched_report = (
-                            replace(
-                                current_sens_report,
-                                branch_norms=current_sens_report.task_branch_norms,
-                                branch_normalized_weights=current_sens_report.task_branch_weights,
-                            )
-                            if (round_idx >= 1 and current_sens_report.task_branch_norms)
-                            else current_sens_report
-                        )
-                        scheduler.update_signals(sched_report, inv_sev)
+                            sim_wall_time_s += fwd_known.wall_time_s
+                            cur_inv_sev = _record_fwd(head_state, fwd_known)
+                            cur_zero_sev = max(cur_inv_sev.values(), default=0.0) == 0.0
+                elif base_sens_report is not None and base_sens_state is not None:
+                    hm = known_metrics.get(head_hash, {})
+                    current_sens_report = reproject_sensitivity_report(
+                        base_sens_report,
+                        branches,
+                        base_sens_state,
+                        head_state,
+                        env.static_bounds(),
+                        current_misfit=hm.get("calibration_misfit"),
+                        current_operating=hm.get("operating_objective"),
+                        ref_misfit=ref_m,
+                    )
 
-                alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
+                if fwd_known is not None:
+                    cur_inv_sev = _record_fwd(head_state, fwd_known)
+                    if head_hash in verified_clean_hashes:
+                        _update_best_from_commit(head_rec.commit_id, head_state)
+
+                inv_sev = cur_inv_sev
+                is_clean_plant = sum(inv_sev.values()) == 0.0
+                if current_sens_report is not None:
+                    sched_rep = (
+                        replace(
+                            current_sens_report,
+                            branch_norms=current_sens_report.task_branch_norms,
+                            branch_normalized_weights=current_sens_report.task_branch_weights,
+                        )
+                        if (round_idx >= 1 and current_sens_report.task_branch_norms)
+                        else current_sens_report
+                    )
+                    if not init_sched_sens:
+                        init_sched_sens = dict(sched_rep.branch_norms)
+                        if is_clean_plant:
+                            clean_baseline_latched = True
+                            init_clean_weights = dict(sched_rep.branch_normalized_weights)
+                    elif is_clean_plant and not clean_baseline_latched and fresh_sens_this_round:
+                        clean_baseline_latched = True
+                        init_sched_sens = dict(sched_rep.branch_norms)
+                        init_clean_weights = dict(sched_rep.branch_normalized_weights)
+                    scheduler.update_signals(sched_rep, inv_sev)
+
+                    if is_clean_plant:
+                        conv_tol = 0.005
+                        tight_tail = ledger.snapshot().remaining_solver_units <= 50.0
+                        for bid, st_b in scheduler.states().items():
+                            if (
+                                st_b.status == BranchStatus.ACTIVE
+                                and inv_sev.get(bid, 0.0) == 0.0
+                                and clean_rounds_by_branch.get(bid, 0) >= 1
+                            ):
+                                bn = sched_rep.branch_norms.get(bid, 0.0)
+                                w0 = init_clean_weights.get(bid, 0.25)
+                                if (fresh_sens_this_round and bn < conv_tol) or (
+                                    tight_tail and w0 < 0.22 and bn < 2.5 * conv_tol
+                                ):
+                                    st_b.status = BranchStatus.CONVERGED
+
+                if not scheduler.active_branches():
+                    break
+
+                if not is_clean_plant and not self._has_custom_scheduler_config:
+                    rem_su_now = ledger.snapshot().remaining_solver_units
+                    if (
+                        round_idx == 0 or consecutive_no_accept_rounds == 0
+                    ) and rem_su_now <= 120.0:
+                        orig_min_su = scheduler._config.min_branch_solver_grant
+                        scheduler._config = replace(scheduler._config, min_branch_solver_grant=2.0)
+                        alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
+                        scheduler._config = replace(
+                            scheduler._config, min_branch_solver_grant=orig_min_su
+                        )
+                        dirty_grants = tuple(
+                            g for g in alloc.grants if inv_sev.get(g.branch_id, 0.0) > 0.0
+                        )
+                        if dirty_grants:
+                            alloc = RoundAllocation(
+                                round_index=alloc.round_index,
+                                grants=dirty_grants,
+                                terminated_branches=alloc.terminated_branches,
+                                total_usd_granted=sum(g.max_usd for g in dirty_grants),
+                                total_solver_units_granted=sum(
+                                    g.max_solver_units for g in dirty_grants
+                                ),
+                            )
+                    elif rem_su_now > 120.0:
+                        orig_min_su = scheduler._config.min_branch_solver_grant
+                        scheduler._config = replace(scheduler._config, min_branch_solver_grant=1.25)
+                        alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
+                        scheduler._config = replace(
+                            scheduler._config, min_branch_solver_grant=orig_min_su
+                        )
+                    else:
+                        alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
+                else:
+                    alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
                 if not alloc.grants:
                     # Only mark BUDGET_EXHAUSTED if branches are still active yet un-fundable
                     if scheduler.active_branches():
@@ -287,6 +515,46 @@ class MASGuidedArm(ArmRunner):
                     ),
                 )
                 paired = [(p, branch_ledgers[p.branch_id]) for p in ordered_proposals]
+
+                def _on_commit(
+                    bid: str,
+                    commit_id: str,
+                    prev_st: ModelState,
+                    new_st: ModelState,
+                    is_disc: bool,
+                    *,
+                    _clean_plant: bool = is_clean_plant,
+                ) -> float | None:
+                    if _clean_plant and not is_disc:
+                        clean_rounds_by_branch[bid] = clean_rounds_by_branch.get(bid, 0) + 1
+                    prev_best_prog = best_progress
+                    prev_bm = best_m
+                    prev_ref_zero = ref_is_zero_sev
+                    _update_best_from_commit(commit_id, new_st)
+                    pm = known_metrics.get(prev_st.state_hash())
+                    cm = known_metrics.get(new_st.state_hash())
+                    if pm is None or cm is None:
+                        return None
+                    if is_disc or prev_bm is None or (ref_is_zero_sev and not prev_ref_zero):
+                        return 0.05
+                    old_j = float(pm.get("scalar_objective", 0.0))
+                    new_j = float(cm.get("scalar_objective", old_j))
+                    rj = (new_j - old_j) / max(abs(old_j), 1.0)
+                    old_m = float(pm.get("calibration_misfit", 0.0))
+                    new_m = float(cm.get("calibration_misfit", old_m))
+                    rcal = ((old_m - new_m) / max(ref_m or old_m, 0.02)) if old_m > 1e-9 else 0.0
+                    old_o = float(pm.get("operating_objective", 0.0))
+                    new_o = float(cm.get("operating_objective", old_o))
+                    ropt = (new_o - old_o) / max(abs(old_o), 1.0)
+                    if _prog(new_m, new_o, new_j) > prev_best_prog + 1e-9:
+                        return max(rj, 0.25 * rcal, ropt, 0.01)
+                    if (
+                        ledger.snapshot().remaining_solver_units > 60.0
+                        and new_m <= max(old_m * 1.05, old_m + 5e-4)
+                    ):
+                        return max(rj, 0.25 * rcal, ropt)
+                    return min(0.0, rj)
+
                 commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(
                     env=env,
                     store=store,
@@ -294,6 +562,8 @@ class MASGuidedArm(ArmRunner):
                     proposals=paired,
                     known_metrics=known_metrics,
                     verified_clean_hashes=verified_clean_hashes,
+                    known_forwards=known_forwards,
+                    on_commit=_on_commit,
                 )
 
                 round_outcomes: list[BranchRoundOutcome] = []
@@ -341,6 +611,8 @@ class MASGuidedArm(ArmRunner):
                 )
                 if round_had_accepted_patch:
                     consecutive_no_accept_rounds = 0
+                    if is_clean_plant and not last_round_had_discrete_commit:
+                        clean_plant_rounds += 1
                 else:
                     consecutive_no_accept_rounds += 1
                 round_idx += 1
@@ -360,34 +632,8 @@ class MASGuidedArm(ArmRunner):
         ):
             status = "BUDGET_EXHAUSTED"
 
-        # Symmetric best-verified clean commit selection (0.0 SU MVCC revert if a late
-        # exploratory commit degraded observable calibration + operating progress).
-        ref_m: float | None = None
-        ref_o: float = 0.0
-        best_commit_id: str | None = None
-        best_progress: float = float("-inf")
-        for rec in store.history("main"):
-            if rec.state_hash not in verified_clean_hashes:
-                continue
-            metrics = known_metrics.get(rec.state_hash)
-            if metrics is None:
-                continue
-            m_val = float(metrics.get("calibration_misfit", 0.0))
-            o_val = float(metrics.get("operating_objective", 0.0))
-            j_val = float(metrics.get("scalar_objective", 0.0))
-            if ref_m is None:
-                ref_m = m_val
-                ref_o = o_val
-            prog = observable_progress_score(
-                m_val,
-                o_val,
-                j_val,
-                ref_misfit=ref_m,
-                ref_operating=ref_o,
-            )
-            if best_commit_id is None or prog >= best_progress:
-                best_commit_id = rec.commit_id
-                best_progress = prog
+        # Zero-SU MVCC revert to the best clean zero-severity frontier commit if a late
+        # exploratory commit degraded observable calibration + operating progress.
         if best_commit_id is not None and best_commit_id != store.head().commit_id:
             store.revert(best_commit_id, agent_id="scheduler")
 
@@ -402,9 +648,7 @@ class MASGuidedArm(ArmRunner):
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
         prov_path = persist_arm_artifacts(env, ledger, config)
-        init_sens = (
-            dict(initial_sens_report.branch_norms) if initial_sens_report is not None else {}
-        )
+        init_sens = dict(init_sched_sens)
         expected_arm = (
             ArmName.MAS_GUIDED_T1
             if self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT

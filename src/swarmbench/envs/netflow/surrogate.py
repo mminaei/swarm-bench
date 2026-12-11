@@ -11,6 +11,7 @@ from swarmbench.envs.netflow.physics import (
     EDGE_V,
     NODE_TO_SUBNET,
     DiscreteConfig,
+    EdgeQuantities,
     NetworkParams,
     compute_edge_quantities,
     compute_nodal_demand_and_deriv,
@@ -74,17 +75,23 @@ def _solve_decoupled_coarse(
     p = np.linspace(P_SUPPLY_BAR, 4.0, NUM_NODES, dtype=np.float64)
     p[0] = P_SUPPLY_BAR
 
-    for _ in range(25):
-        eq = compute_edge_quantities(p, T_frozen, g_coarse, u_eff, discrete)
-        demand, ddemand_dp, outlet = compute_nodal_demand_and_deriv(p, net)
+    def _eval_hydraulic_residual(
+        p_vec: NDArray[np.float64],
+    ) -> tuple[NDArray[np.float64], EdgeQuantities, NDArray[np.float64]]:
+        eq_l = compute_edge_quantities(p_vec, T_frozen, g_coarse, u_eff, discrete)
+        demand, ddemand_dp, outlet = compute_nodal_demand_and_deriv(p_vec, net)
+        rp = np.zeros(NUM_NODES, dtype=np.float64)
+        rp[1:] = unit_scale_node[1:] * demand[1:] + outlet[1:]
+        np.add.at(rp, EDGE_U, eq_l.q)
+        np.add.at(rp, EDGE_V, -eq_l.q)
+        rp[0] = p_vec[0] - P_SUPPLY_BAR
+        return rp, eq_l, ddemand_dp
 
-        R_p = np.zeros(NUM_NODES, dtype=np.float64)
-        R_p[1:] = unit_scale_node[1:] * demand[1:] + outlet[1:]
-        np.add.at(R_p, EDGE_U, eq.q)
-        np.add.at(R_p, EDGE_V, -eq.q)
-        R_p[0] = p[0] - P_SUPPLY_BAR
+    R_p, eq, ddemand_dp = _eval_hydraulic_residual(p)
+    r_inf = float(np.max(np.abs(R_p)))
 
-        if float(np.max(np.abs(R_p))) < 1e-10:
+    for _ in range(30):
+        if r_inf < 1e-11:
             break
 
         J_p = np.zeros((NUM_NODES, NUM_NODES), dtype=np.float64)
@@ -105,9 +112,22 @@ def _solve_decoupled_coarse(
         step_max = float(np.max(np.abs(dp)))
         if step_max > 2.0:
             dp = dp * (2.0 / step_max)
-        p += dp
 
-    eq = compute_edge_quantities(p, T_frozen, g_coarse, u_eff, discrete)
+        alpha = 1.0
+        for _ in range(12):
+            cand = p + alpha * dp
+            cand[0] = P_SUPPLY_BAR
+            R_c, eq_c, ddemand_c = _eval_hydraulic_residual(cand)
+            rc = float(np.max(np.abs(R_c)))
+            if np.isfinite(rc) and (rc < r_inf or rc < 1e-11):
+                p, R_p, eq, ddemand_dp, r_inf = cand, R_c, eq_c, ddemand_c, rc
+                break
+            alpha *= 0.5
+        else:
+            p = p + alpha * dp
+            p[0] = P_SUPPLY_BAR
+            R_p, eq, ddemand_dp = _eval_hydraulic_residual(p)
+            r_inf = float(np.max(np.abs(R_p)))
 
     # 1-pass decoupled linear thermal solve
     A_T = np.zeros((NUM_NODES, NUM_NODES), dtype=np.float64)

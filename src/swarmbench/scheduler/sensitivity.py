@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal
 
@@ -9,7 +10,7 @@ import numpy as np
 from scipy.stats import qmc
 
 from swarmbench.config import SOLVER_UNIT_COARSE
-from swarmbench.envs.base import EngineeringEnv, ForwardResult, SubproblemBranchSpec
+from swarmbench.envs.base import CoarseResult, EngineeringEnv, ForwardResult, SubproblemBranchSpec
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.state.models import ModelState
@@ -159,6 +160,120 @@ def _normalize_branch_weights(norms: dict[str, float]) -> dict[str, float]:
     return {k: v / total for k, v in norms.items()}
 
 
+def compute_task_branch_norms(
+    branches: Sequence[SubproblemBranchSpec],
+    state: ModelState,
+    bounds: dict[str, tuple[float, float]],
+    polyak_step: dict[str, float],
+    grad_calibration_misfit: dict[str, float],
+    grad_operating_objective: dict[str, float],
+    calibration_misfit: float,
+    operating_objective: float,
+    *,
+    ref_misfit: float | None = None,
+) -> dict[str, float]:
+    """Compute scale-stable dimensionless task sensitivity norms per branch.
+
+    Uses a reference misfit denominator so calibration norms shrink smoothly toward
+    0 as calibration_misfit vanishes instead of self-canceling, and combines branch
+    calibration progress with box-headroom-projected control RMS sensitivity.
+    """
+    m_denom = max(float(ref_misfit) if ref_misfit is not None else 0.0, calibration_misfit, 0.020)
+    o_denom = max(abs(operating_objective), 1.0)
+    out: dict[str, float] = {}
+    for branch in branches:
+        pkeys = [f"params.{pk}" for pk in branch.param_keys]
+        ckeys = [f"controls.{ck}" for ck in branch.control_keys]
+        if not pkeys and not ckeys:
+            out[branch.branch_id] = 0.0
+            continue
+        cal_gain = sum(
+            (
+                max(
+                    0.0,
+                    -polyak_step.get(qk, 0.0) * float(grad_calibration_misfit.get(qk, 0.0)),
+                )
+                / m_denom
+            )
+            if calibration_misfit > 1e-12
+            else 0.0
+            for qk in pkeys
+        )
+        sq_opt = 0.0
+        for qk in ckeys:
+            lo, hi = bounds.get(qk, (0.0, 1.0))
+            cur_c = state.controls.get(qk.split(".", 1)[1])
+            go_val = float(grad_operating_objective.get(qk, 0.0))
+            if cur_c is not None:
+                cur_f = float(cur_c)
+                headroom = max(0.0, hi - cur_f) if go_val >= 0.0 else max(0.0, cur_f - lo)
+            else:
+                headroom = max(hi - lo, 1e-6)
+            ro = (headroom * abs(go_val)) / o_denom
+            sq_opt += ro * ro
+        rms_opt = (math.sqrt(sq_opt) / math.sqrt(len(ckeys))) if ckeys else 0.0
+        out[branch.branch_id] = math.hypot(0.24 * cal_gain, rms_opt)
+    return out
+
+
+def reproject_sensitivity_report(
+    report: SensitivityReport,
+    branches: Sequence[SubproblemBranchSpec],
+    base_state: ModelState,
+    current_state: ModelState,
+    bounds: dict[str, tuple[float, float]],
+    *,
+    current_misfit: float | None = None,
+    current_operating: float | None = None,
+    ref_misfit: float | None = None,
+) -> SensitivityReport:
+    """Zero-SU algebraic reprojection of a sensitivity report onto current_state."""
+    if not report.polyak_calibration_step and not report.normalized_control_gradient:
+        return report
+    rem_polyak: dict[str, float] = {}
+    for qk, orig_dp in report.polyak_calibration_step.items():
+        pkey = qk.split(".", 1)[1]
+        if pkey in base_state.params and pkey in current_state.params:
+            lo, hi = bounds.get(qk, (-1e12, 1e12))
+            target = min(hi, max(lo, float(base_state.params[pkey]) + float(orig_dp)))
+            rem_polyak[qk] = round(float(target - float(current_state.params[pkey])), 6)
+        else:
+            rem_polyak[qk] = orig_dp
+    _, norm_ctrl = compute_role_separated_adjoint_guidance(
+        0.0,
+        {},
+        report.grad_operating_objective,
+        bounds,
+        state=current_state,
+    )
+    m_val = float(
+        current_misfit if current_misfit is not None else (report.calibration_misfit or 0.0)
+    )
+    o_val = float(
+        current_operating if current_operating is not None else (report.operating_objective or 0.0)
+    )
+    task_norms = compute_task_branch_norms(
+        branches,
+        current_state,
+        bounds,
+        rem_polyak,
+        report.grad_calibration_misfit,
+        report.grad_operating_objective,
+        m_val,
+        o_val,
+        ref_misfit=ref_misfit,
+    )
+    return replace(
+        report,
+        calibration_misfit=m_val,
+        operating_objective=o_val,
+        polyak_calibration_step=rem_polyak,
+        normalized_control_gradient=norm_ctrl,
+        task_branch_norms=task_norms,
+        task_branch_weights=_normalize_branch_weights(task_norms),
+    )
+
+
 class SensitivityEngine:
     """Computes scale-normalized per-branch sensitivities under Tier 1 or Tier 2."""
 
@@ -195,12 +310,27 @@ class SensitivityEngine:
         *,
         agent_id: str = "sensitivity_engine",
         branch_id: str = "global",
+        known_fine_misfit: float | None = None,
+        ref_misfit: float | None = None,
     ) -> SensitivityReport:
         if self._tier == SensitivityTier.TIER_1_ADJOINT:
-            return self._compute_tier1(env, state, ledger, agent_id=agent_id, branch_id=branch_id)
+            return self._compute_tier1(
+                env,
+                state,
+                ledger,
+                agent_id=agent_id,
+                branch_id=branch_id,
+                ref_misfit=ref_misfit,
+            )
         if self._tier2_method == Tier2Method.COARSE_FD:
             return self._compute_tier2_coarse_fd(
-                env, state, ledger, agent_id=agent_id, branch_id=branch_id
+                env,
+                state,
+                ledger,
+                agent_id=agent_id,
+                branch_id=branch_id,
+                known_fine_misfit=known_fine_misfit,
+                ref_misfit=ref_misfit,
             )
         return self._compute_tier2_sobol(
             env, state, ledger, agent_id=agent_id, branch_id=branch_id
@@ -214,6 +344,7 @@ class SensitivityEngine:
         *,
         agent_id: str,
         branch_id: str,
+        ref_misfit: float | None = None,
     ) -> SensitivityReport:
         su_before = ledger.snapshot().spent_solver_units
         adj = env.evaluate_adjoint(
@@ -222,8 +353,9 @@ class SensitivityEngine:
         su_spent = ledger.snapshot().spent_solver_units - su_before
 
         bounds = env.static_bounds()
+        branches = env.branches()
         branch_norms: dict[str, float] = {}
-        for branch in env.branches():
+        for branch in branches:
             qkeys = _branch_qualified_keys(branch)
             if not qkeys:
                 branch_norms[branch.branch_id] = 0.0
@@ -245,35 +377,17 @@ class SensitivityEngine:
         )
         m_val = float(adj.forward.calibration_misfit)
         o_val = float(adj.forward.operating_objective)
-        task_branch_norms: dict[str, float] = {}
-        for branch in env.branches():
-            qkeys = _branch_qualified_keys(branch)
-            if not qkeys:
-                task_branch_norms[branch.branch_id] = 0.0
-                continue
-            sq_task = 0.0
-            for qk in qkeys:
-                lo, hi = bounds.get(qk, (0.0, 1.0))
-                if qk.startswith("params."):
-                    eff_step = polyak_step.get(qk, 0.0)
-                    gm_val = float(adj.grad_calibration_misfit.get(qk, 0.0))
-                    r_cal = (
-                        (max(0.0, -eff_step * gm_val) / max(m_val, 1e-9))
-                        if m_val > 1e-12
-                        else 0.0
-                    )
-                    sq_task += r_cal * r_cal
-                else:
-                    cur_c = state.controls.get(qk.split(".", 1)[1])
-                    go_val = float(adj.grad_operating_objective.get(qk, 0.0))
-                    if cur_c is not None:
-                        cur_f = float(cur_c)
-                        headroom = max(0.0, hi - cur_f) if go_val >= 0.0 else max(0.0, cur_f - lo)
-                    else:
-                        headroom = max(hi - lo, 1e-6)
-                    r_opt = (headroom * abs(go_val)) / max(abs(o_val), 1.0)
-                    sq_task += r_opt * r_opt
-            task_branch_norms[branch.branch_id] = math.sqrt(sq_task) / math.sqrt(len(qkeys))
+        task_branch_norms = compute_task_branch_norms(
+            branches,
+            state,
+            bounds,
+            polyak_step,
+            adj.grad_calibration_misfit,
+            adj.grad_operating_objective,
+            m_val,
+            o_val,
+            ref_misfit=ref_misfit,
+        )
 
         return SensitivityReport(
             tier=SensitivityTier.TIER_1_ADJOINT,
@@ -302,6 +416,8 @@ class SensitivityEngine:
         *,
         agent_id: str,
         branch_id: str,
+        known_fine_misfit: float | None = None,
+        ref_misfit: float | None = None,
     ) -> SensitivityReport:
         branches = env.branches()
         bounds = env.static_bounds()
@@ -316,12 +432,14 @@ class SensitivityEngine:
 
         n_evals = 0
         param_grads: dict[str, float] = {}
+        grad_m: dict[str, float] = {}
+        grad_o: dict[str, float] = {}
         branch_norms: dict[str, float] = {b.branch_id: 0.0 for b in branches}
 
         full_cost = 2.0 * len(all_qkeys) * SOLVER_UNIT_COARSE
         use_full_fd = self._full_per_param_fd or (full_cost <= max_su + 1e-12)
 
-        def eval_coarse(cand: ModelState) -> float | None:
+        def eval_coarse(cand: ModelState) -> CoarseResult | None:
             nonlocal n_evals
             spent_so_far = ledger.snapshot().spent_solver_units - su_before
             if spent_so_far + SOLVER_UNIT_COARSE > max_su + 1e-12:
@@ -335,7 +453,10 @@ class SensitivityEngine:
                     raise
                 return None
             n_evals += 1
-            return res.scalar_objective
+            return res
+
+        base_m: float | None = None
+        base_o: float | None = None
 
         if use_full_fd:
             for _, qk in all_qkeys:
@@ -346,81 +467,128 @@ class SensitivityEngine:
                     h = min(h, max(hi - val, 0.0), max(val - lo, 0.0))
                 if h <= 1e-12:
                     continue
-                j_plus = eval_coarse(_with_updated_scalars(state, {qk: val + h}))
-                if j_plus is None:
+                r_plus = eval_coarse(_with_updated_scalars(state, {qk: val + h}))
+                if r_plus is None:
                     break
-                j_minus = eval_coarse(_with_updated_scalars(state, {qk: val - h}))
-                if j_minus is None:
+                r_minus = eval_coarse(_with_updated_scalars(state, {qk: val - h}))
+                if r_minus is None:
                     break
-                param_grads[qk] = (j_plus - j_minus) / (2.0 * h)
-
-            for b in branches:
-                qkeys = _branch_qualified_keys(b)
-                if not qkeys:
-                    continue
-                sq_sum = 0.0
-                for qk in qkeys:
-                    lo, hi = bounds.get(qk, (0.0, 1.0))
-                    scale = max(hi - lo, 1e-12)
-                    g = param_grads.get(qk, 0.0)
-                    sq_sum += (scale * g) ** 2
-                branch_norms[b.branch_id] = math.sqrt(sq_sum) / math.sqrt(len(qkeys))
+                if base_m is None:
+                    base_m = 0.5 * (r_plus.calibration_misfit + r_minus.calibration_misfit)
+                    base_o = 0.5 * (r_plus.operating_objective + r_minus.operating_objective)
+                param_grads[qk] = (r_plus.scalar_objective - r_minus.scalar_objective) / (2.0 * h)
+                grad_m[qk] = (r_plus.calibration_misfit - r_minus.calibration_misfit) / (2.0 * h)
+                grad_o[qk] = (r_plus.operating_objective - r_minus.operating_objective) / (2.0 * h)
         else:
-            # Deterministic scale-normalized branch subspace probes bounded by max_su
-            for b in branches:
-                qkeys = _branch_qualified_keys(b)
-                d = len(qkeys)
-                if d == 0:
-                    continue
-                scales = np.array(
-                    [
-                        max(bounds.get(qk, (0.0, 1.0))[1] - bounds.get(qk, (0.0, 1.0))[0], 1e-12)
-                        for qk in qkeys
-                    ],
-                    dtype=float,
-                )
-                u1 = np.ones(d, dtype=float) / math.sqrt(d)
-                alt = [1.0 if i % 2 == 0 else -1.0 for i in range(d)]
-                u2 = np.array(alt, dtype=float) / math.sqrt(d)
-                probes = (u1, u2) if d > 1 else (u1,)
-
-                dir_derivs: list[float] = []
-                for u in probes:
-                    delta = self._fd_rel_step * 100.0
-                    # Ensure step stays inside bounds
-                    for idx, qk in enumerate(qkeys):
+            # Role-separated coarse FD: 1 shared baseline + exact unaliased per-control probes
+            # + 2 orthogonal Walsh probes per branch over params.* only.
+            c_base = eval_coarse(state)
+            if c_base is not None:
+                base_m = c_base.calibration_misfit
+                base_o = c_base.operating_objective
+                for b in branches:
+                    for ck in b.control_keys:
+                        qk = f"controls.{ck}"
                         val = _get_scalar(state, qk)
                         lo, hi = bounds.get(qk, (-1e12, 1e12))
-                        step_i = abs(u[idx]) * scales[idx]
-                        if step_i > 1e-15:
-                            max_d = min(max(hi - val, 0.0), max(val - lo, 0.0)) / step_i
-                            delta = min(delta, max_d)
-                    if delta <= 1e-12:
-                        continue
-                    up_plus = {
-                        qk: _get_scalar(state, qk) + delta * scales[i] * float(u[i])
-                        for i, qk in enumerate(qkeys)
-                    }
-                    up_minus = {
-                        qk: _get_scalar(state, qk) - delta * scales[i] * float(u[i])
-                        for i, qk in enumerate(qkeys)
-                    }
-                    j_plus = eval_coarse(_with_updated_scalars(state, up_plus))
-                    if j_plus is None:
-                        break
-                    j_minus = eval_coarse(_with_updated_scalars(state, up_minus))
-                    if j_minus is None:
-                        break
-                    deriv = (j_plus - j_minus) / (2.0 * delta)
-                    dir_derivs.append(deriv)
-                    for i, qk in enumerate(qkeys):
-                        prev = param_grads.get(qk, 0.0)
-                        param_grads[qk] = prev + deriv * float(u[i]) / scales[i]
+                        span = max(hi - lo, 1e-6)
+                        h = max(self._fd_rel_step * 10.0 * span, 1e-5)
+                        step = h if val + h <= hi else (-h if val - h >= lo else 0.0)
+                        if abs(step) <= 1e-12:
+                            continue
+                        c_pert = eval_coarse(_with_updated_scalars(state, {qk: val + step}))
+                        if c_pert is None:
+                            break
+                        param_grads[qk] = (c_pert.scalar_objective - c_base.scalar_objective) / step
+                        grad_m[qk] = (
+                            c_pert.calibration_misfit - c_base.calibration_misfit
+                        ) / step
+                        grad_o[qk] = (
+                            c_pert.operating_objective - c_base.operating_objective
+                        ) / step
 
-                if dir_derivs:
-                    branch_norms[b.branch_id] = math.sqrt(
-                        sum(v * v for v in dir_derivs) / len(dir_derivs)
+                walsh2: tuple[tuple[float, ...], ...] = (
+                    (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+                    (1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0),
+                )
+                for b in branches:
+                    pkeys = [f"params.{pk}" for pk in b.param_keys]
+                    d = len(pkeys)
+                    if d == 0:
+                        continue
+                    scales = np.array(
+                        [
+                            max(
+                                bounds.get(qk, (0.0, 1.0))[1] - bounds.get(qk, (0.0, 1.0))[0],
+                                1e-12,
+                            )
+                            for qk in pkeys
+                        ],
+                        dtype=float,
                     )
+                    probes = walsh2 if d > 1 else (walsh2[0],)
+                    for w in probes:
+                        u = np.array([w[i % len(w)] for i in range(d)], dtype=float) / math.sqrt(d)
+                        delta = self._fd_rel_step * 100.0
+                        up: dict[str, float] = {}
+                        adu = np.zeros(d, dtype=float)
+                        for i, qk in enumerate(pkeys):
+                            val = _get_scalar(state, qk)
+                            lo, hi = bounds.get(qk, (-1e12, 1e12))
+                            cv = min(hi, max(lo, val + delta * scales[i] * float(u[i])))
+                            if abs(cv - val) < 1e-12:
+                                cv = min(hi, max(lo, val - delta * scales[i] * float(u[i])))
+                            up[qk] = cv
+                            adu[i] = (cv - val) / scales[i]
+                        unorm = float(np.dot(adu, adu))
+                        if unorm <= 1e-24:
+                            continue
+                        c_pert = eval_coarse(_with_updated_scalars(state, up))
+                        if c_pert is None:
+                            break
+                        dj = c_pert.scalar_objective - c_base.scalar_objective
+                        dm = c_pert.calibration_misfit - c_base.calibration_misfit
+                        do = c_pert.operating_objective - c_base.operating_objective
+                        for i, qk in enumerate(pkeys):
+                            coef = float(adu[i]) / (unorm * float(scales[i]))
+                            param_grads[qk] = param_grads.get(qk, 0.0) + dj * coef
+                            grad_m[qk] = grad_m.get(qk, 0.0) + dm * coef
+                            grad_o[qk] = grad_o.get(qk, 0.0) + do * coef
+
+        for b in branches:
+            qkeys = _branch_qualified_keys(b)
+            if not qkeys:
+                continue
+            sq_sum = 0.0
+            for qk in qkeys:
+                lo, hi = bounds.get(qk, (0.0, 1.0))
+                scale = max(hi - lo, 1e-12)
+                g = param_grads.get(qk, 0.0)
+                sq_sum += (scale * g) ** 2
+            branch_norms[b.branch_id] = math.sqrt(sq_sum) / math.sqrt(len(qkeys))
+
+        m_eff = float(base_m or 0.0)
+        if known_fine_misfit is not None:
+            m_eff = min(m_eff, float(known_fine_misfit))
+        o_eff = float(base_o or 0.0)
+        polyak_step, norm_ctrl = compute_role_separated_adjoint_guidance(
+            m_eff,
+            grad_m,
+            grad_o,
+            bounds,
+            state=state,
+        )
+        task_branch_norms = compute_task_branch_norms(
+            branches,
+            state,
+            bounds,
+            polyak_step,
+            grad_m,
+            grad_o,
+            m_eff,
+            o_eff,
+            ref_misfit=ref_misfit,
+        )
 
         su_spent = ledger.snapshot().spent_solver_units - su_before
         return SensitivityReport(
@@ -431,6 +599,14 @@ class SensitivityEngine:
             param_gradients=param_grads,
             solver_units_spent=su_spent,
             n_evaluations=n_evals,
+            calibration_misfit=m_eff,
+            operating_objective=o_eff,
+            grad_calibration_misfit=grad_m,
+            grad_operating_objective=grad_o,
+            polyak_calibration_step=polyak_step,
+            normalized_control_gradient=norm_ctrl,
+            task_branch_norms=task_branch_norms,
+            task_branch_weights=_normalize_branch_weights(task_branch_norms),
         )
 
     def _compute_tier2_sobol(

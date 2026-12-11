@@ -196,7 +196,16 @@ class CreditScheduler:
             if self._states[bid].status == BranchStatus.ACTIVE
         ]
 
-        effective_min_su = min(cfg.min_branch_solver_grant, 1.25 if avail_su >= 1.25 else 1.0)
+        total_cap_su = snapshot.spent_solver_units + snapshot.remaining_solver_units
+        scaled_min_su = min(
+            cfg.min_branch_solver_grant,
+            max(1.25, _floor_quarter(0.10 * total_cap_su)),
+        )
+        effective_min_su = (
+            scaled_min_su
+            if avail_su >= 2.0 * scaled_min_su
+            else (1.25 if avail_su >= 1.25 else 1.0)
+        )
         if not active or avail_su < effective_min_su or avail_usd < cfg.min_branch_usd_grant:
             return RoundAllocation(
                 round_index=round_index,
