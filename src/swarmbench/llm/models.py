@@ -58,3 +58,4 @@ class LLMResponse:
     latency_s: float
     simulated_latency_s: float
     raw_provider_payload: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None

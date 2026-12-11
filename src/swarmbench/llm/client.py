@@ -192,6 +192,7 @@ class LLMClient(ABC):
                 for tc in response.tool_calls
             ],
             "thinking_text": response.thinking_text,
+            "finish_reason": response.finish_reason,
             "usage": {
                 "input_tokens_uncached": response.usage.input_tokens_uncached,
                 "input_tokens_cached": response.usage.input_tokens_cached,

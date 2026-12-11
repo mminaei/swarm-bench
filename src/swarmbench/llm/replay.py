@@ -127,6 +127,13 @@ class ReplayLLMClient(LLMClient):
             )
             for tc in rec.get("tool_calls", ())
         )
+        raw_payload = dict(rec.get("raw_provider_payload", {}))
+        raw_finish = rec.get("finish_reason")
+        if raw_finish is None:
+            cands = raw_payload.get("candidates")
+            if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+                raw_finish = cands[0].get("finishReason")
+        finish_reason = str(raw_finish) if raw_finish is not None else None
         return LLMResponse(
             call_id=str(rec["call_id"]),
             model_id=str(rec["model_id"]),
@@ -137,5 +144,6 @@ class ReplayLLMClient(LLMClient):
             usd_cost=float(rec["usd_cost"]),
             latency_s=float(rec.get("latency_s", 0.0)),
             simulated_latency_s=float(rec.get("simulated_latency_s", 0.0)),
-            raw_provider_payload=dict(rec.get("raw_provider_payload", {})),
+            raw_provider_payload=raw_payload,
+            finish_reason=finish_reason,
         )

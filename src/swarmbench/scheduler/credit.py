@@ -3,9 +3,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from swarmbench.ledger.budget import BudgetSnapshot
-from swarmbench.scheduler.sensitivity import SensitivityReport
+
+if TYPE_CHECKING:
+    from swarmbench.scheduler.sensitivity import SensitivityReport
 
 
 class BranchStatus(StrEnum):
@@ -40,10 +43,12 @@ class BranchLedgerState:
     normalized_sensitivity: float = 0.0
     invariant_severity: float = 0.0
     rounds_allocated: int = 0
+    cost_rounds: int = 0
     recent_rel_gains: list[float] = field(default_factory=list)
     consecutive_gate_rejections: int = 0
     total_usd_spent: float = 0.0
     total_solver_units_spent: float = 0.0
+    last_avg_cost: float = 0.25
     last_priority_score: float = 0.0
 
 
@@ -91,7 +96,11 @@ class CreditScheduler:
         self._branch_ids = branch_ids
         self._config = config if config is not None else SchedulerConfig()
         self._states: dict[str, BranchLedgerState] = {
-            bid: BranchLedgerState(branch_id=bid) for bid in branch_ids
+            bid: BranchLedgerState(
+                branch_id=bid,
+                last_avg_cost=self._config.min_cost_floor,
+            )
+            for bid in branch_ids
         }
 
     def update_signals(
@@ -118,9 +127,12 @@ class CreditScheduler:
         cfg = self._config
         for out in outcomes:
             st = self._states[out.branch_id]
+            su = max(0.0, float(out.solver_units_spent))
             st.total_usd_spent += max(0.0, float(out.usd_spent))
-            st.total_solver_units_spent += max(0.0, float(out.solver_units_spent))
+            st.total_solver_units_spent += su
             st.rounds_allocated += 1
+            if su > 0.0:
+                st.cost_rounds += 1
             if out.gate_accepted:
                 st.consecutive_gate_rejections = 0
                 st.recent_rel_gains.append(float(out.rel_objective_gain))
@@ -139,6 +151,27 @@ class CreditScheduler:
                 and st.invariant_severity == 0.0
             ):
                 st.status = BranchStatus.PLATEAUED
+
+    def branch_avg_cost(self, branch_id: str) -> float:
+        """Return effective solver-unit cost average for a branch.
+
+        Computed strictly from turns that actually spent solver units (at the merge
+        gate). A funded branch whose turns all produced no patch (0.0 SU) cannot
+        undercut patch-producing peers at min_cost_floor or lower its cost average.
+        """
+        cfg = self._config
+        st = self._states[branch_id]
+        if st.cost_rounds > 0:
+            return max(st.total_solver_units_spent / st.cost_rounds, cfg.min_cost_floor)
+        if st.rounds_allocated == 0:
+            return cfg.min_cost_floor
+        billed_peer_avgs = [
+            max(s.total_solver_units_spent / s.cost_rounds, cfg.min_cost_floor)
+            for s in self._states.values()
+            if s.status == BranchStatus.ACTIVE and s.cost_rounds > 0
+        ]
+        peer_floor = max(billed_peer_avgs) if billed_peer_avgs else max(1.0, cfg.min_cost_floor)
+        return max(st.last_avg_cost, peer_floor)
 
     def allocate_round(
         self,
@@ -186,10 +219,8 @@ class CreditScheduler:
         priorities: dict[str, float] = {}
         for st in active:
             norm_inv = (st.invariant_severity / inv_sum) if inv_sum > 0.0 else 0.0
-            avg_cost = max(
-                st.total_solver_units_spent / max(st.rounds_allocated, 1),
-                cfg.min_cost_floor,
-            )
+            avg_cost = self.branch_avg_cost(st.branch_id)
+            st.last_avg_cost = avg_cost
             numerator = (
                 cfg.sensitivity_weight * st.normalized_sensitivity
                 + cfg.invariant_weight * norm_inv
