@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from swarmbench.arms import ArmConfig, MASGuidedArm
 from swarmbench.arms import mas_guided as mas_guided_mod
+from swarmbench.arms.base import MERGE_GATE_RESERVE_SU
 from swarmbench.arms.mas_typed_gate import BranchProposalResult, run_typed_worker_branch
 from swarmbench.arms.tools import branch_qualified_keys
 from swarmbench.config import (
@@ -17,6 +20,7 @@ from swarmbench.config import (
     BudgetCap,
     BudgetTier,
     ExecutionMode,
+    get_budget_cap,
 )
 from swarmbench.envs.netflow import NetFlowEnv
 from swarmbench.ledger.budget import BudgetLedger
@@ -25,7 +29,13 @@ from swarmbench.ledger.pricing import PricingTable
 from swarmbench.llm import MockLLMClient
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import LLMRequest, LLMResponse, ToolCall
-from swarmbench.scheduler.sensitivity import SensitivityEngine, SensitivityTier
+from swarmbench.scheduler.credit import CreditScheduler, RoundAllocation
+from swarmbench.scheduler.sensitivity import (
+    SensitivityEngine,
+    SensitivityReport,
+    SensitivityTier,
+    Tier2Method,
+)
 from swarmbench.state.models import PatchOp, PatchOpKind, StatePatch
 
 _SEED = 101
@@ -368,3 +378,188 @@ def test_mas_guided_plateau_with_healthy_budget_ends_completed(
     assert snap.remaining_usd > 0.0
     assert snap.remaining_solver_units >= 1.25 * 100
     assert res.status == "COMPLETED"
+
+
+# ------------------------------------ covered 2-round no-progress stop (final)
+
+
+def test_mas_guided_t2_seed_104_medium_survives_round_0_and_passes_invariants(
+    tmp_path: Path,
+) -> None:
+    cap = get_budget_cap("netflow", BudgetTier.MEDIUM)
+    env = NetFlowEnv(seed=104, exact_adjoint_enabled=False)
+    run_dir = tmp_path / "t2_s104_med"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ledger = BudgetLedger(
+        cap=cap,
+        pricing=_pricing(),
+        execution_mode=ExecutionMode.MOCK_MECHANICS,
+        ledger_path=run_dir / "ledger.jsonl",
+    )
+    llm = MockLLMClient(seed=104, pricing=_pricing())
+    cfg = ArmConfig(
+        arm_name=ArmName.MAS_GUIDED_T2,
+        model_id=DEFAULT_MOCK_MODEL_ID,
+        temperature=0.0,
+        budget_tier=BudgetTier.MEDIUM,
+        budget_cap=cap,
+        execution_mode=ExecutionMode.MOCK_MECHANICS,
+        max_steps=40,
+        run_dir=run_dir,
+    )
+    res = MASGuidedArm(
+        sensitivity_tier=SensitivityTier.TIER_2_BLACKBOX,
+        tier2_method=Tier2Method.COARSE_FD,
+    ).run(env, llm, ledger, cfg)
+
+    audit_records = [
+        json.loads(line)
+        for line in (run_dir / "gate_audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    commit_records = [
+        json.loads(line)
+        for line in (run_dir / "commits.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    r0_records = [rec for rec in audit_records if "-r0-" in str(rec.get("patch_id", ""))]
+    assert r0_records, "expected round-0 gate audit entries"
+    assert all(rec["accepted"] is False for rec in r0_records)
+    assert len(audit_records) > len(r0_records), "run must survive past round 0"
+    assert any(rec["accepted"] is True for rec in audit_records)
+    assert len(commit_records) >= 2
+    assert res.oracle_score.invariants_passed is True
+    assert res.invariant_violations == 0
+    assert res.corrupted_commits == 0
+    assert not res.budget_snapshot.overdraft_detected
+
+
+def test_mas_guided_stall_after_all_branches_funded_and_two_no_accept_rounds_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = BudgetCap(max_usd=100.0, max_solver_units=10_000.0)
+    env = NetFlowEnv(seed=_SEED)
+    all_bids = {b.branch_id for b in env.branches()}
+    funded_seen: set[str] = set()
+    script = _RoundScript(accept=True, patch=True, rel_gain=0.5)
+
+    def _worker(**kw: Any) -> BranchProposalResult:
+        funded_seen.add(kw["branch"].branch_id)
+        return script.worker(**kw)
+
+    def _commit(**kw: Any) -> tuple[dict[str, Any], bool]:
+        # Round 0 accepts (counter resets to 0); rounds 1 and 2 accept nothing.
+        accepted = script.rounds == 0
+        script.rounds += 1
+        out = {p.branch_id: (accepted, None, 0.0, 0.5) for p, _ in kw["proposals"]}
+        return out, False
+
+    monkeypatch.setattr(mas_guided_mod, "run_typed_worker_branch", _worker)
+    monkeypatch.setattr(mas_guided_mod, "commit_branch_proposals_deterministically", _commit)
+    llm = MockLLMClient(seed=_SEED, pricing=_pricing())
+    res = MASGuidedArm(sensitivity_tier=SensitivityTier.TIER_1_ADJOINT).run(
+        env, llm, _ledger(cap), _config(cap)
+    )
+
+    assert funded_seen == all_bids
+    assert script.rounds == 3
+    assert res.budget_snapshot.remaining_usd > 0.0
+    assert res.budget_snapshot.remaining_solver_units >= MERGE_GATE_RESERVE_SU
+    assert res.status == "COMPLETED"
+
+
+def test_mas_guided_waits_for_unfunded_active_branch_and_covers_unfunded_terminal_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = BudgetCap(max_usd=100.0, max_solver_units=10_000.0)
+
+    # Sub-case A: one active branch is withheld from grants during rounds 0 and 1,
+    # then funded in round 2. Even though rounds 0 and 1 accept nothing, the run
+    # must NOT stop after round 1 until that active branch has been funded.
+    env_a = NetFlowEnv(seed=_SEED)
+    held_branch = env_a.branches()[-1].branch_id
+    orig_allocate = CreditScheduler.allocate_round
+
+    def _withholding_allocate(
+        self: CreditScheduler,
+        round_index: int,
+        snapshot: Any,
+        **kw: Any,
+    ) -> RoundAllocation:
+        alloc = orig_allocate(self, round_index, snapshot, **kw)
+        if round_index < 2:
+            kept = tuple(g for g in alloc.grants if g.branch_id != held_branch)
+            return RoundAllocation(
+                round_index=alloc.round_index,
+                grants=kept,
+                terminated_branches=alloc.terminated_branches,
+                total_usd_granted=sum(g.max_usd for g in kept),
+                total_solver_units_granted=sum(g.max_solver_units for g in kept),
+            )
+        return alloc
+
+    monkeypatch.setattr(CreditScheduler, "allocate_round", _withholding_allocate)
+    script_a = _RoundScript(accept=False, patch=True)
+    res_a = _run_scripted(monkeypatch, script_a, cap, _ledger(cap), env_a)
+    assert script_a.rounds == 3
+    assert res_a.status == "COMPLETED"
+
+    # Sub-case B: one branch transitions directly to CONVERGED unfunded on round 0
+    # (zero normalized sensitivity and zero invariant severity). The unfunded
+    # terminal branch counts as covered so 2 straight no-accept rounds stop cleanly
+    # without deadlocking to max_steps.
+    monkeypatch.setattr(CreditScheduler, "allocate_round", orig_allocate)
+    env_b = NetFlowEnv(seed=_SEED)
+    terminal_bid = env_b.branches()[-1].branch_id
+    orig_compute = SensitivityEngine.compute
+
+    def _zero_one_branch_sens(
+        self: SensitivityEngine,
+        env_arg: Any,
+        state: Any,
+        ledger_arg: Any,
+        **kw: Any,
+    ) -> SensitivityReport:
+        rep = orig_compute(self, env_arg, state, ledger_arg, **kw)
+        norms = dict(rep.branch_norms)
+        weights = dict(rep.branch_normalized_weights)
+        norms[terminal_bid] = 0.0
+        weights[terminal_bid] = 0.0
+        return SensitivityReport(
+            tier=rep.tier,
+            method=rep.method,
+            branch_norms=norms,
+            branch_normalized_weights=weights,
+            param_gradients=rep.param_gradients,
+            solver_units_spent=rep.solver_units_spent,
+            n_evaluations=rep.n_evaluations,
+        )
+
+    orig_inv_sev = env_b.branch_invariant_severity
+    monkeypatch.setattr(SensitivityEngine, "compute", _zero_one_branch_sens)
+    monkeypatch.setattr(
+        env_b,
+        "branch_invariant_severity",
+        lambda st, fwd: {
+            bid: (0.0 if bid == terminal_bid else val)
+            for bid, val in orig_inv_sev(st, fwd).items()
+        },
+    )
+    funded_b: set[str] = set()
+    script_b = _RoundScript(accept=False, patch=True)
+
+    def _worker_b(**kw: Any) -> BranchProposalResult:
+        funded_b.add(kw["branch"].branch_id)
+        return script_b.worker(**kw)
+
+    monkeypatch.setattr(mas_guided_mod, "run_typed_worker_branch", _worker_b)
+    monkeypatch.setattr(
+        mas_guided_mod, "commit_branch_proposals_deterministically", script_b.commit
+    )
+    llm_b = MockLLMClient(seed=_SEED, pricing=_pricing())
+    res_b = MASGuidedArm(sensitivity_tier=SensitivityTier.TIER_1_ADJOINT).run(
+        env_b, llm_b, _ledger(cap), _config(cap)
+    )
+    assert terminal_bid not in funded_b
+    assert script_b.rounds == 2
+    assert res_b.status == "COMPLETED"

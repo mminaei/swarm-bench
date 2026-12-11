@@ -35,6 +35,20 @@ from swarmbench.scheduler.sensitivity import (
 )
 from swarmbench.state.store import TypedStateStore
 
+# Spec §4.3 plateau window: consecutive rounds with zero accepted patches
+# required (once all branches are covered) to stop a run for no progress.
+NO_PROGRESS_PLATEAU_ROUNDS = 2
+
+
+def _all_branches_covered(
+    branch_ids: tuple[str, ...],
+    funded_branches: set[str],
+    active_branch_ids: tuple[str, ...],
+) -> bool:
+    """Return True when every branch has been funded at least once or is terminal."""
+    active_set = set(active_branch_ids)
+    return all(bid in funded_branches or bid not in active_set for bid in branch_ids)
+
 
 class MASGuidedArm(ArmRunner):
     """Arm D: TypedStateStore + billed MergeGate + SensitivityEngine (T1/T2) + CreditScheduler."""
@@ -103,14 +117,17 @@ class MASGuidedArm(ArmRunner):
         current_sens_report: SensitivityReport | None = None
         last_sens_head_hash: str | None = None
 
-        # Budget-driven rounds (Task 15): continue while budget remains, at least
-        # one branch is active, and the previous round produced an accepted patch.
-        # Backstop: never exceed config.max_steps rounds total.
+        # Budget-driven rounds (Task 15): continue while budget remains and at
+        # least one branch is active, stopping early for no progress only when
+        # every branch has been funded at least once (or reached a terminal
+        # state unfunded) AND NO_PROGRESS_PLATEAU_ROUNDS consecutive rounds have
+        # produced no accepted patch. Backstop: never exceed config.max_steps.
         max_rounds_backstop = max(1, config.max_steps)
         status = "COMPLETED"
         allow_worker_adjoint = False
         round_idx = 0
-        prev_round_had_accepted_patch = True
+        funded_branches: set[str] = set()
+        consecutive_no_accept_rounds = 0
 
         try:
             while round_idx < max_rounds_backstop:
@@ -118,9 +135,13 @@ class MASGuidedArm(ArmRunner):
                 if snap_loop.remaining_usd <= 0.0 or snap_loop.remaining_solver_units <= 0.0:
                     status = "BUDGET_EXHAUSTED"
                     break
-                if not scheduler.active_branches():
+                active_branch_ids = scheduler.active_branches()
+                if not active_branch_ids:
                     break
-                if round_idx > 0 and not prev_round_had_accepted_patch:
+                if (
+                    consecutive_no_accept_rounds >= NO_PROGRESS_PLATEAU_ROUNDS
+                    and _all_branches_covered(branch_ids, funded_branches, active_branch_ids)
+                ):
                     break
                 head_rec = store.head()
                 head_state = store.head_state()
@@ -171,6 +192,7 @@ class MASGuidedArm(ArmRunner):
                     if scheduler.active_branches():
                         status = "BUDGET_EXHAUSTED"
                     break
+                funded_branches.update(g.branch_id for g in alloc.grants)
 
                 grant_by_bid = {g.branch_id: g for g in alloc.grants}
                 branch_ledgers = {
@@ -247,11 +269,15 @@ class MASGuidedArm(ArmRunner):
                     _ = grant_by_bid[bid]
 
                 scheduler.record_round_outcomes(tuple(round_outcomes))
-                prev_round_had_accepted_patch = any(
+                round_had_accepted_patch = any(
                     p.patch is not None
                     and commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))[0]
                     for p in proposals
                 )
+                if round_had_accepted_patch:
+                    consecutive_no_accept_rounds = 0
+                else:
+                    consecutive_no_accept_rounds += 1
                 round_idx += 1
                 if gate_exhausted or status == "BUDGET_EXHAUSTED":
                     status = "BUDGET_EXHAUSTED"
