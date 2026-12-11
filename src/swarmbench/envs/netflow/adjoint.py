@@ -108,7 +108,7 @@ def compute_exact_adjoint(
     sensor_q_edges: tuple[int, ...],
     sensor_q_obs: NDArray[np.float64],
     *,
-    w_cal: float = 10.0,
+    w_cal: float = 42.0,
 ) -> NetFlowAdjointOutput:
     """Exact discrete adjoint for calibration misfit M, operating obj O, and J = O - w_cal*M."""
     t0 = time.perf_counter()

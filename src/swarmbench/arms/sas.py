@@ -265,17 +265,21 @@ class SASArm(ArmRunner):
                 if finished:
                     break
 
-            # Ensure final edited state has a verified fine check if budget allows
-            if (
-                last_verified_hash != current_state.state_hash()
-                and ledger.snapshot().remaining_solver_units >= 1.0
-            ):
+        except BudgetExhaustedError:
+            status = "BUDGET_EXHAUSTED"
+
+        # Ensure final edited state has a verified fine check if solver budget allows,
+        # even when the LLM loop stopped due to USD reservation exhaustion.
+        if (
+            last_verified_hash != current_state.state_hash()
+            and ledger.snapshot().remaining_solver_units >= 1.0
+        ):
+            try:
                 fwd_final = toolbox.run_forward(current_state)
                 sim_wall_time_s += fwd_final.wall_time_s
                 _record_verification(current_state, fwd_final)
-
-        except BudgetExhaustedError:
-            status = "BUDGET_EXHAUSTED"
+            except BudgetExhaustedError:
+                status = "BUDGET_EXHAUSTED"
 
         final_state = best_verified_state if best_verified_state is not None else current_state
         oracle_score = env.score_final_oracle(final_state)

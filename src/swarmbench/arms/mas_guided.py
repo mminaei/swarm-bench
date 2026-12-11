@@ -14,6 +14,7 @@ from swarmbench.arms.base import (
 )
 from swarmbench.arms.mas_typed_gate import (
     commit_branch_proposals_deterministically,
+    proposal_commit_priority_bucket,
     run_typed_worker_branch,
 )
 from swarmbench.config import ArmName, BudgetCap
@@ -33,6 +34,7 @@ from swarmbench.scheduler.sensitivity import (
     SensitivityTier,
     Tier2Method,
 )
+from swarmbench.state.models import PatchOpKind
 from swarmbench.state.store import TypedStateStore
 
 # Spec §4.3 plateau window: consecutive rounds with zero accepted patches
@@ -128,6 +130,8 @@ class MASGuidedArm(ArmRunner):
         round_idx = 0
         funded_branches: set[str] = set()
         consecutive_no_accept_rounds = 0
+        last_round_had_discrete_commit = False
+        pending_first_rejection_retry: set[str] = set()
 
         try:
             while round_idx < max_rounds_backstop:
@@ -141,6 +145,7 @@ class MASGuidedArm(ArmRunner):
                 if (
                     consecutive_no_accept_rounds >= NO_PROGRESS_PLATEAU_ROUNDS
                     and _all_branches_covered(branch_ids, funded_branches, active_branch_ids)
+                    and not (pending_first_rejection_retry & set(active_branch_ids))
                 ):
                     break
                 head_rec = store.head()
@@ -148,8 +153,13 @@ class MASGuidedArm(ArmRunner):
                 head_hash = head_state.state_hash()
 
                 # Compute or refresh sensitivity & observable branch severity
-                need_sens = current_sens_report is None or (
-                    round_idx % self._recompute_interval == 0 and head_hash != last_sens_head_hash
+                need_sens = (
+                    current_sens_report is None
+                    or (last_round_had_discrete_commit and head_hash != last_sens_head_hash)
+                    or (
+                        round_idx % self._recompute_interval == 0
+                        and head_hash != last_sens_head_hash
+                    )
                 )
                 if need_sens:
                     rem_su = ledger.snapshot().remaining_solver_units
@@ -193,6 +203,8 @@ class MASGuidedArm(ArmRunner):
                         status = "BUDGET_EXHAUSTED"
                     break
                 funded_branches.update(g.branch_id for g in alloc.grants)
+                for g in alloc.grants:
+                    pending_first_rejection_retry.discard(g.branch_id)
 
                 grant_by_bid = {g.branch_id: g for g in alloc.grants}
                 branch_ledgers = {
@@ -232,12 +244,7 @@ class MASGuidedArm(ArmRunner):
                 ordered_proposals = sorted(
                     proposals,
                     key=lambda p: (
-                        0
-                        if (
-                            p.patch is not None
-                            and any(op.op.value == "set_discrete" for op in p.patch.ops)
-                        )
-                        else 1,
+                        proposal_commit_priority_bucket(p.patch, head_state),
                         -grant_by_bid[p.branch_id].priority_score,
                         p.branch_id,
                     ),
@@ -269,6 +276,26 @@ class MASGuidedArm(ArmRunner):
                     _ = grant_by_bid[bid]
 
                 scheduler.record_round_outcomes(tuple(round_outcomes))
+                last_round_had_discrete_commit = any(
+                    p.patch is not None
+                    and commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))[0]
+                    and any(
+                        op.op == PatchOpKind.SET_DISCRETE
+                        and head_state.discrete.get(op.key) != op.value
+                        for op in p.patch.ops
+                    )
+                    for p in proposals
+                )
+                sched_states = scheduler.states()
+                for p in proposals:
+                    acc, fb, _, _ = commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))
+                    if (
+                        p.patch is not None
+                        and not acc
+                        and fb is not None
+                        and sched_states[p.branch_id].rounds_allocated == 1
+                    ):
+                        pending_first_rejection_retry.add(p.branch_id)
                 round_had_accepted_patch = any(
                     p.patch is not None
                     and commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))[0]

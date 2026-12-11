@@ -497,7 +497,7 @@ def evaluate_calibration_and_operating_metrics(
     sensor_T_obs: NDArray[np.float64],
     sensor_q_edges: tuple[int, ...],
     sensor_q_obs: NDArray[np.float64],
-    w_cal: float = 10.0,
+    w_cal: float = 42.0,
 ) -> tuple[float, float, float]:
     """Compute (calibration_misfit M, operating_objective O, scalar_objective J)."""
     n_s = float(len(sensor_p_nodes) + len(sensor_T_nodes) + len(sensor_q_edges))

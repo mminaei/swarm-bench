@@ -148,6 +148,28 @@ def _format_gemini_contents(messages: tuple[ChatMessage, ...]) -> list[dict[str,
     return out
 
 
+def is_gemini_mandatory_thinking_model(model_id: str) -> bool:
+    """Return True for Gemini 3+ models that cannot fully disable internal thinking."""
+    low = model_id.strip().lower()
+    if not low.startswith("gemini-"):
+        return False
+    rest = low[len("gemini-") :]
+    major_str = rest.split(".", 1)[0].split("-", 1)[0]
+    return major_str.isdigit() and int(major_str) >= 3
+
+
+def _gemini_zero_thinking_config(model_id: str) -> dict[str, Any]:
+    """Build generation-appropriate thinkingConfig when max_thinking_tokens == 0.
+
+    Gemini 3+ models use discrete `thinkingLevel` tiers (mutually exclusive with
+    `thinkingBudget`; `low` is the lowest supported tier on `gemini-3.8-flash`),
+    whereas Gemini 2.5 models disable thinking via `thinkingBudget=0`.
+    """
+    if is_gemini_mandatory_thinking_model(model_id):
+        return {"thinkingLevel": "low"}
+    return {"thinkingBudget": 0}
+
+
 class LiveLLMClient(LLMClient):
     """Fail-closed live provider adapter for OpenAI, Anthropic, and Google Gemini."""
 
@@ -255,8 +277,10 @@ class LiveLLMClient(LLMClient):
                 "temperature": request.temperature,
                 "maxOutputTokens": request.max_output_tokens + request.max_thinking_tokens,
             }
-            if request.max_thinking_tokens >= 0:
+            if request.max_thinking_tokens > 0:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": request.max_thinking_tokens}
+            elif request.max_thinking_tokens == 0:
+                gen_cfg["thinkingConfig"] = _gemini_zero_thinking_config(request.model_id)
             payload = {
                 "systemInstruction": {"parts": [{"text": request.system_prompt}]},
                 "contents": _format_gemini_contents(request.messages),

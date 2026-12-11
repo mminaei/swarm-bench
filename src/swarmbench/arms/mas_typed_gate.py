@@ -32,9 +32,12 @@ from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import ChatMessage, LLMRequest
+from swarmbench.llm.providers import is_gemini_mandatory_thinking_model
 from swarmbench.llm.tokenizer import tokenize_deterministic
-from swarmbench.state.models import ModelState, StatePatch
+from swarmbench.state.models import ModelState, PatchOpKind, StatePatch
 from swarmbench.state.store import CommitOutcome, TypedStateStore
+
+GEMINI3_RECOVERY_THINKING_HEADROOM: int = 1024
 
 _TYPED_WORKER_SYS_PROMPT = (
     "You own only your assigned branch keys over an MVCC store. Repair discrete faults "
@@ -71,6 +74,20 @@ def _has_gradient_in_context(
         if isinstance(grad, dict) and len(grad) > 0:
             return True
     return last_coarse_grad is not None and len(last_coarse_grad) > 0
+
+
+def proposal_commit_priority_bucket(patch: StatePatch | None, base_state: ModelState) -> int:
+    """Order conservation-restoring discrete repairs (0) ahead of other discrete repairs (1)
+    and continuous-only or no-op patches (2)."""
+    if patch is None:
+        return 2
+    has_changed_discrete = False
+    for op in patch.ops:
+        if op.op == PatchOpKind.SET_DISCRETE and base_state.discrete.get(op.key) != op.value:
+            has_changed_discrete = True
+            if op.key.startswith("unit_scale") or op.key in {"minpv_enabled", "bhp_unit_mode"}:
+                return 0
+    return 1 if has_changed_discrete else 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,13 +214,18 @@ def run_typed_worker_branch(
             if has_gradient:
                 turn_system_prompt += _TYPED_GRADIENT_PRESENT_SUFFIX
 
+            recovery_headroom = (
+                GEMINI3_RECOVERY_THINKING_HEADROOM
+                if recovery_substep and is_gemini_mandatory_thinking_model(config.model_id)
+                else 0
+            )
             req = LLMRequest(
                 model_id=config.model_id,
                 temperature=config.temperature,
                 system_prompt=turn_system_prompt,
                 tool_schemas=turn_tool_schemas,
                 messages=tuple(thread_messages),
-                max_output_tokens=config.max_output_tokens,
+                max_output_tokens=config.max_output_tokens + recovery_headroom,
                 max_thinking_tokens=0 if recovery_substep else config.max_thinking_tokens,
                 agent_id=agent_id,
                 branch_id=branch.branch_id,
@@ -246,9 +268,19 @@ def run_typed_worker_branch(
                 upd_arg = upd if isinstance(upd, (dict, str)) else {}
                 ops = updates_dict_to_patch_ops(local_state, upd_arg, allowed_keys=allowed_keys)
                 if ops:
+                    has_discrete_change = any(
+                        op.op == PatchOpKind.SET_DISCRETE
+                        and local_state.discrete.get(op.key) != op.value
+                        for op in ops
+                    )
+                    staged_discrete_only = False
+                    if has_discrete_change and any(op.op != PatchOpKind.SET_DISCRETE for op in ops):
+                        ops = tuple(op for op in ops if op.op == PatchOpKind.SET_DISCRETE)
+                        upd_arg = {f"discrete.{op.key}": op.value for op in ops}
+                        staged_discrete_only = True
                     raw_claims = tc.arguments.get("claim_metrics")
                     claims: dict[str, float] = {}
-                    if isinstance(raw_claims, dict):
+                    if not staged_discrete_only and isinstance(raw_claims, dict):
                         for ck, cv in raw_claims.items():
                             if isinstance(cv, (int, float)) and not isinstance(cv, bool):
                                 claims[str(ck)] = float(cv)
@@ -580,12 +612,7 @@ class MASTypedGateArm(ArmRunner):
             ordered_proposals = sorted(
                 proposals,
                 key=lambda p: (
-                    0
-                    if (
-                        p.patch is not None
-                        and any(op.op.value == "set_discrete" for op in p.patch.ops)
-                    )
-                    else 1,
+                    proposal_commit_priority_bucket(p.patch, head_state),
                     p.branch_id,
                 ),
             )

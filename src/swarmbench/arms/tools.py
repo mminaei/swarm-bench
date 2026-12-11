@@ -243,6 +243,12 @@ def updates_dict_to_patch_ops(
             section, key = "controls", clean_k
         elif clean_k in state.discrete:
             section, key = "discrete", clean_k
+        elif clean_k.startswith("params_") and clean_k[len("params_") :] in state.params:
+            section, key = "params", clean_k[len("params_") :]
+        elif clean_k.startswith("controls_") and clean_k[len("controls_") :] in state.controls:
+            section, key = "controls", clean_k[len("controls_") :]
+        elif clean_k.startswith("discrete_") and clean_k[len("discrete_") :] in state.discrete:
+            section, key = "discrete", clean_k[len("discrete_") :]
         else:
             continue
 
@@ -290,6 +296,12 @@ def adjoint_to_compact_dict(adj: AdjointResult) -> dict[str, Any]:
         "forward": forward_to_compact_dict(adj.forward),
         "grad_scalar_objective": {
             k: round(float(v), 6) for k, v in sorted(adj.grad_scalar_objective.items())
+        },
+        "grad_calibration_misfit": {
+            k: round(float(v), 6) for k, v in sorted(adj.grad_calibration_misfit.items())
+        },
+        "grad_operating_objective": {
+            k: round(float(v), 6) for k, v in sorted(adj.grad_operating_objective.items())
         },
     }
 
