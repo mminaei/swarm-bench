@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from swarmbench.arms.base import (
+    MERGE_GATE_RESERVE_SU,
     ArmConfig,
     ArmRunner,
     ArmRunResult,
@@ -132,9 +133,7 @@ class MASGuidedArm(ArmRunner):
                 if need_sens:
                     rem_su = ledger.snapshot().remaining_solver_units
                     sens_cost = (
-                        1.5
-                        if self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT
-                        else 0.5
+                        1.5 if self._sensitivity_tier == SensitivityTier.TIER_1_ADJOINT else 0.5
                     )
                     if rem_su >= sens_cost or current_sens_report is None:
                         current_sens_report = sens_engine.compute(
@@ -233,9 +232,7 @@ class MASGuidedArm(ArmRunner):
                 round_outcomes: list[BranchRoundOutcome] = []
                 for p in proposals:
                     bid = p.branch_id
-                    acc, fb, gate_su, rel_gain = commit_outcomes.get(
-                        bid, (False, None, 0.0, 0.0)
-                    )
+                    acc, fb, gate_su, rel_gain = commit_outcomes.get(bid, (False, None, 0.0, 0.0))
                     feedback_by_branch[bid] = fb
                     snap_b = branch_ledgers[bid].snapshot()
                     round_outcomes.append(
@@ -261,6 +258,15 @@ class MASGuidedArm(ArmRunner):
                     break
 
         except BudgetExhaustedError:
+            status = "BUDGET_EXHAUSTED"
+
+        # Reconcile: a run that ends unable to fund the minimum continuation (a merge-gate
+        # reserve of solver units, or any USD) is BUDGET_EXHAUSTED, whichever loop exit fired.
+        final_snap = ledger.snapshot()
+        if (
+            final_snap.remaining_usd <= 0.0
+            or final_snap.remaining_solver_units < MERGE_GATE_RESERVE_SU
+        ):
             status = "BUDGET_EXHAUSTED"
 
         final_state = store.head_state()

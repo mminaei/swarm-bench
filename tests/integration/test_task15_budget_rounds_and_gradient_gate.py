@@ -335,3 +335,36 @@ def test_no_gradient_worker_can_execute_run_coarse() -> None:
     base = dict(env.call_counts)
     _run_worker(env, branch, llm, None)
     assert env.call_counts["coarse"] > base["coarse"]
+
+
+# ------------------------------------------------- status reconciliation (Part A)
+
+
+def test_mas_guided_t2_tiny_cap_ends_budget_exhausted() -> None:
+    cap = BudgetCap(max_usd=0.02, max_solver_units=4.0)
+    env = NetFlowEnv(seed=_SEED, exact_adjoint_enabled=False)
+    ledger = _ledger(cap)
+    llm = MockLLMClient(seed=_SEED, pricing=_pricing())
+    res = MASGuidedArm(sensitivity_tier=SensitivityTier.TIER_2_BLACKBOX).run(
+        env, llm, ledger, _config(cap)
+    )
+    assert res.status == "BUDGET_EXHAUSTED"
+    assert not res.budget_snapshot.overdraft_detected
+
+
+def test_mas_guided_plateau_with_healthy_budget_ends_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = BudgetCap(max_usd=100.0, max_solver_units=10_000.0)
+    env = NetFlowEnv(seed=_SEED)
+    monkeypatch.setattr(
+        env,
+        "branch_invariant_severity",
+        lambda *_a, **_k: {b.branch_id: 0.0 for b in env.branches()},
+    )
+    script = _RoundScript(accept=True, patch=True, rel_gain=0.0)
+    res = _run_scripted(monkeypatch, script, cap, _ledger(cap), env)
+    snap = res.budget_snapshot
+    assert snap.remaining_usd > 0.0
+    assert snap.remaining_solver_units >= 1.25 * 100
+    assert res.status == "COMPLETED"

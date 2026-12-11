@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from swarmbench.arms.base import (
+    MERGE_GATE_RESERVE_SU,
     ArmConfig,
     ArmRunner,
     ArmRunResult,
@@ -319,7 +320,7 @@ def run_typed_worker_branch(
                             "emit propose_patch directly, do not call run_forward/run_coarse."
                         ),
                     }
-                elif rem_su < 1.25:
+                elif rem_su < MERGE_GATE_RESERVE_SU:
                     tool_out = {"skipped": "reserved_for_merge_gate"}
                     thread_messages.append(
                         ChatMessage(
@@ -331,7 +332,7 @@ def run_typed_worker_branch(
                     )
                     break
                 else:
-                    max_p = min(3, max(0, int((rem_su - 1.25) / 0.25)))
+                    max_p = min(3, max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25)))
                     p_keys = sorted(
                         k for k in allowed_keys if k.startswith(("params.", "controls."))
                     )
@@ -467,12 +468,9 @@ def commit_branch_proposals_deterministically(
             outcomes[prop.branch_id] = (True, None, gate_su, rel_gain)
         else:
             fb = _compact_feedback(outcome)
-            if (
-                outcome.gate_rejection is not None
-                and any(
-                    r.get("code") == "BUDGET_EXHAUSTED"
-                    for r in outcome.gate_rejection.get("rejections", [])
-                )
+            if outcome.gate_rejection is not None and any(
+                r.get("code") == "BUDGET_EXHAUSTED"
+                for r in outcome.gate_rejection.get("rejections", [])
             ):
                 any_exhausted = True
             outcomes[prop.branch_id] = (False, fb, gate_su, 0.0)

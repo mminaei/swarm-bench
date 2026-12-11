@@ -144,7 +144,7 @@ class MergeGate:
         actual_metrics: dict[str, float],
     ) -> list[GateRejection]:
         rejections: list[GateRejection] = []
-        for key, claimed in claim_metrics.items():
+        for key, claimed in sorted(claim_metrics.items()):
             if key not in actual_metrics:
                 rejections.append(
                     GateRejection(

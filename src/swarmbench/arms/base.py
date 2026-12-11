@@ -13,6 +13,9 @@ from swarmbench.ledger.provenance import capture_provenance, write_run_artifacts
 from swarmbench.llm.client import LLMClient
 from swarmbench.state.models import ModelState
 
+# Solver units a branch worker leaves untouched for the billed MergeGate replay.
+MERGE_GATE_RESERVE_SU = 1.25
+
 
 @dataclass(frozen=True, slots=True)
 class ArmConfig:
