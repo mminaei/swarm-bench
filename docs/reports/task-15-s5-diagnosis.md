@@ -69,5 +69,12 @@ Any change touches the Task 15 stop rule and needs owner approval.
   - `gate-s4 [MOCK_MECHANICS]: FAIL (SAS_WINS)` (all `FIXED` checks `PASS`; `LOW mean = +1.543`)
   - `gate-s5 [MOCK_MECHANICS]: PASS WITH DIFFICULTY` (all 3 `FIXED` checks `PASS`, including `guided_t2_zero_invariant_violations_medium_high = True`; `guided_t2_beats_sas_medium_high`: `MARGINAL`, `MEDIUM mean=+4.713 [-0.415, +11.073]`, `HIGH mean=+0.246 [-8.802, +9.539]`; `guided_t2_beats_mas_prose_medium_high`: `MARGINAL`, `MEDIUM mean=+26.254 [+19.877, +32.632]`, `HIGH mean=+10.066 [+0.000, +30.198]`; `low_tier_head_to_head`: `+6.312`).
 
-### Live rematch status (`runs/single_live_s101_t15`)
-- **BLOCKED** (`$0` real API spend, no mock substitution): launching `execute_arm_run` against `gemini-3.8-flash` failed immediately with `ProviderCallError: gemini HTTP 400 error (no retries performed)`. Endpoint response confirmed `HTTP 400 INVALID_ARGUMENT` / `reason: API_KEY_INVALID` (`"API key not valid. Please pass a valid API key."`) for the `GEMINI_API_KEY` currently in `.env` / environment. Live rematch is ready to run as soon as a valid `GEMINI_API_KEY` is provided.
+### Live rematch (`runs/single_live_s101_t15`, `LIVE_LLM_MEASURED`)
+Mirrored `runs/single_live_s101` identically (`gemini-3.8-flash`, `netflow`, seed 101, `MEDIUM` `$0.25 / 60.0 SU`, `max_steps=40`, `temperature=0.0`, `config.json` verified identical; `0` overdrafts, `0` corrupted commits, `0` invariant violations):
+
+| Arm | Status | Composite | USD spent | SU spent | `scalar_objective` | `operating_objective` | `calibration_misfit` | Defects |
+|---|---|---|---|---|---|---|---|---|
+| `SAS` | `COMPLETED` | `54.773445515689104` | `$0.0847062` / `$0.25` | `14.25` / `60.0` | `23.780018319783487` | `24.011515261611105` | `0.023149694182761974` | `3/3` |
+| `MAS-Guided-T1` | `COMPLETED` | `25.950474139897562` | `$0.0209115` / `$0.25` | `9.0` / `60.0` | `21.38592148997994` | `21.60000300856752` | `0.021408151858757996` | `2/3` |
+
+`SAS` won the live seed-101 rematch (`54.77` vs `25.95`). In `MAS-Guided-T1`, gradient-gated tool filtering worked as designed (`coarse = 0`, `subnet-2` and `subnet-1` proposed patches directly and committed cleanly), but `subnet-0` emitted empty `tool_calls = []` in rounds 1, 2, and 3 (leaving its defect unrepaired and triggering the covered 2-round no-progress stop after 7 LLM calls / 2 accepted patches).
