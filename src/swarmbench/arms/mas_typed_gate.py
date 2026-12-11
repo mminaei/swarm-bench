@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from swarmbench.arms.base import (
+    MERGE_GATE_RESERVE_SU,
     ArmConfig,
     ArmRunner,
     ArmRunResult,
@@ -41,6 +42,30 @@ _TYPED_WORKER_SYS_PROMPT = (
     "satisfy conservation (<1e-4), and maximize scalar_objective J (positive gradients = ascent). "
     "Emit flat qualified keys in propose_patch. Never invent unverified claim_metrics."
 )
+
+_TYPED_GRADIENT_PRESENT_SUFFIX = (
+    " You already have an injected gradient in latest_adjoint.grad_scalar_objective"
+    " (or directional_gradients) for your branch keys. Do NOT call run_forward or"
+    " run_coarse to obtain sensitivity information. Emit propose_patch directly from"
+    " the gradient you already have: move each continuous key along its gradient"
+    " (positive gradient = ascent on J), respecting static_bounds."
+)
+
+# Tools that only re-derive sensitivity the worker already holds when a gradient
+# is in context. Conditioned on gradient presence, never on arm name.
+_REDUNDANT_SENSITIVITY_TOOLS: frozenset[str] = frozenset({"run_forward", "run_coarse"})
+
+
+def _has_gradient_in_context(
+    last_adj: dict[str, Any] | None,
+    last_coarse_grad: dict[str, float] | None,
+) -> bool:
+    """True when injected or freshly obtained sensitivity data is already in context."""
+    if last_adj is not None:
+        grad = last_adj.get("grad_scalar_objective")
+        if isinstance(grad, dict) and len(grad) > 0:
+            return True
+    return last_coarse_grad is not None and len(last_coarse_grad) > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,11 +168,25 @@ def run_typed_worker_branch(
             user_msg = ChatMessage(role="user", content=json.dumps(turn_payload, sort_keys=True))
             thread_messages.append(user_msg)
 
+            # Gradient-gated tool access (Task 15): when sensitivity is already in
+            # context, hide the redundant sensitivity tools for this turn and add a
+            # direct propose_patch instruction. Workers without a gradient keep
+            # the full unfiltered schema set.
+            has_gradient = _has_gradient_in_context(last_adj, last_coarse_grad)
+            turn_tool_schemas = (
+                tuple(s for s in tool_schemas if s.name not in _REDUNDANT_SENSITIVITY_TOOLS)
+                if has_gradient
+                else tool_schemas
+            )
+            turn_system_prompt = f"{_TYPED_WORKER_SYS_PROMPT}\nBranch={branch.branch_id}"
+            if has_gradient:
+                turn_system_prompt += _TYPED_GRADIENT_PRESENT_SUFFIX
+
             req = LLMRequest(
                 model_id=config.model_id,
                 temperature=config.temperature,
-                system_prompt=f"{_TYPED_WORKER_SYS_PROMPT}\nBranch={branch.branch_id}",
-                tool_schemas=tool_schemas,
+                system_prompt=turn_system_prompt,
+                tool_schemas=turn_tool_schemas,
                 messages=tuple(thread_messages),
                 max_output_tokens=min(512, config.max_output_tokens),
                 max_thinking_tokens=min(256, config.max_thinking_tokens),
@@ -270,7 +309,18 @@ def run_typed_worker_branch(
                 last_adj = adjoint_to_compact_dict(adj)
                 tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
             elif tc.name == "run_coarse":
-                if rem_su < 1.25:
+                if _has_gradient_in_context(last_adj, last_coarse_grad):
+                    # Gradient already in context: do not bill a redundant solve.
+                    # Fall through to the tool message so the next substep can
+                    # emit propose_patch directly from the injected gradient.
+                    tool_out = {
+                        "skipped": "gradient_already_available",
+                        "instruction": (
+                            "Sensitivity already in latest_adjoint/directional_gradients; "
+                            "emit propose_patch directly, do not call run_forward/run_coarse."
+                        ),
+                    }
+                elif rem_su < MERGE_GATE_RESERVE_SU:
                     tool_out = {"skipped": "reserved_for_merge_gate"}
                     thread_messages.append(
                         ChatMessage(
@@ -281,22 +331,33 @@ def run_typed_worker_branch(
                         )
                     )
                     break
-                max_p = min(3, max(0, int((rem_su - 1.25) / 0.25)))
-                p_keys = sorted(k for k in allowed_keys if k.startswith(("params.", "controls.")))
-                coarse, dgrad = toolbox.run_coarse(
-                    local_state,
-                    probe_keys=p_keys,
-                    max_probes=max_p,
-                )
-                sim_latency += coarse.wall_time_s
-                last_coarse_grad = dgrad
-                last_coarse_hash = coarse.state_hash
-                tool_out = {
-                    "state_hash": coarse.state_hash,
-                    "directional_gradients": dgrad,
-                }
+                else:
+                    max_p = min(3, max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25)))
+                    p_keys = sorted(
+                        k for k in allowed_keys if k.startswith(("params.", "controls."))
+                    )
+                    coarse, dgrad = toolbox.run_coarse(
+                        local_state,
+                        probe_keys=p_keys,
+                        max_probes=max_p,
+                    )
+                    sim_latency += coarse.wall_time_s
+                    last_coarse_grad = dgrad
+                    last_coarse_hash = coarse.state_hash
+                    tool_out = {
+                        "state_hash": coarse.state_hash,
+                        "directional_gradients": dgrad,
+                    }
             elif tc.name == "run_forward":
-                if rem_su < 2.0:
+                if _has_gradient_in_context(last_adj, last_coarse_grad):
+                    tool_out = {
+                        "skipped": "gradient_already_available",
+                        "instruction": (
+                            "Sensitivity already in latest_adjoint/directional_gradients; "
+                            "emit propose_patch directly, do not call run_forward/run_coarse."
+                        ),
+                    }
+                elif rem_su < 2.0:
                     tool_out = {"skipped": "reserved_for_merge_gate"}
                     thread_messages.append(
                         ChatMessage(
@@ -307,10 +368,11 @@ def run_typed_worker_branch(
                         )
                     )
                     break
-                fwd = toolbox.run_forward(local_state)
-                sim_latency += fwd.wall_time_s
-                last_fwd = forward_to_compact_dict(fwd)
-                tool_out = {"latest_forward": last_fwd}
+                else:
+                    fwd = toolbox.run_forward(local_state)
+                    sim_latency += fwd.wall_time_s
+                    last_fwd = forward_to_compact_dict(fwd)
+                    tool_out = {"latest_forward": last_fwd}
             else:
                 tool_out = {"ok": True}
 
@@ -406,12 +468,9 @@ def commit_branch_proposals_deterministically(
             outcomes[prop.branch_id] = (True, None, gate_su, rel_gain)
         else:
             fb = _compact_feedback(outcome)
-            if (
-                outcome.gate_rejection is not None
-                and any(
-                    r.get("code") == "BUDGET_EXHAUSTED"
-                    for r in outcome.gate_rejection.get("rejections", [])
-                )
+            if outcome.gate_rejection is not None and any(
+                r.get("code") == "BUDGET_EXHAUSTED"
+                for r in outcome.gate_rejection.get("rejections", [])
             ):
                 any_exhausted = True
             outcomes[prop.branch_id] = (False, fb, gate_su, 0.0)
