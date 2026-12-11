@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from swarmbench.arms.base import (
@@ -17,7 +18,8 @@ from swarmbench.arms.mas_typed_gate import (
     proposal_commit_priority_bucket,
     run_typed_worker_branch,
 )
-from swarmbench.config import ArmName, BudgetCap
+from swarmbench.arms.sas import observable_progress_score
+from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName, BudgetCap
 from swarmbench.envs.base import AdjointDisabledError, EngineeringEnv
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
@@ -115,6 +117,7 @@ class MASGuidedArm(ArmRunner):
         thread_histories: dict[str, list[ChatMessage]] = {bid: [] for bid in branch_ids}
         feedback_by_branch: dict[str, dict[str, Any] | None] = {bid: None for bid in branch_ids}
         known_metrics: dict[str, dict[str, float]] = {}
+        verified_clean_hashes: set[str] = set()
         initial_sens_report: SensitivityReport | None = None
         current_sens_report: SensitivityReport | None = None
         last_sens_head_hash: str | None = None
@@ -184,7 +187,15 @@ class MASGuidedArm(ArmRunner):
                             initial_sens_report = current_sens_report
 
                         inv_sev: dict[str, float] = {bid: 0.0 for bid in branch_ids}
-                        if ledger.snapshot().remaining_solver_units >= 2.25:
+                        fwd0 = (
+                            current_sens_report.forward
+                            if (
+                                current_sens_report.forward is not None
+                                and current_sens_report.forward.state_hash == head_hash
+                            )
+                            else None
+                        )
+                        if fwd0 is None and ledger.snapshot().remaining_solver_units >= 2.25:
                             fwd0 = env.evaluate_forward(
                                 head_state,
                                 ledger,
@@ -193,13 +204,33 @@ class MASGuidedArm(ArmRunner):
                                 role="scheduler",
                             )
                             sim_wall_time_s += fwd0.wall_time_s
+                        if fwd0 is not None:
                             known_metrics[head_hash] = {
                                 "scalar_objective": fwd0.scalar_objective,
                                 "calibration_misfit": fwd0.calibration_misfit,
                                 "operating_objective": fwd0.operating_objective,
                             }
+                            if (
+                                fwd0.all_finite
+                                and fwd0.dynamic_bounds_ok
+                                and fwd0.mass_residual < CONSERVATION_RESIDUAL_TOL
+                                and (
+                                    fwd0.energy_residual is None
+                                    or fwd0.energy_residual < CONSERVATION_RESIDUAL_TOL
+                                )
+                            ):
+                                verified_clean_hashes.add(head_hash)
                             inv_sev = env.branch_invariant_severity(head_state, fwd0)
-                        scheduler.update_signals(current_sens_report, inv_sev)
+                        sched_report = (
+                            replace(
+                                current_sens_report,
+                                branch_norms=current_sens_report.task_branch_norms,
+                                branch_normalized_weights=current_sens_report.task_branch_weights,
+                            )
+                            if (round_idx >= 1 and current_sens_report.task_branch_norms)
+                            else current_sens_report
+                        )
+                        scheduler.update_signals(sched_report, inv_sev)
 
                 alloc = scheduler.allocate_round(round_idx, ledger.snapshot())
                 if not alloc.grants:
@@ -262,6 +293,7 @@ class MASGuidedArm(ArmRunner):
                     audit_path=audit_path,
                     proposals=paired,
                     known_metrics=known_metrics,
+                    verified_clean_hashes=verified_clean_hashes,
                 )
 
                 round_outcomes: list[BranchRoundOutcome] = []
@@ -327,6 +359,37 @@ class MASGuidedArm(ArmRunner):
             or final_snap.remaining_solver_units < MERGE_GATE_RESERVE_SU
         ):
             status = "BUDGET_EXHAUSTED"
+
+        # Symmetric best-verified clean commit selection (0.0 SU MVCC revert if a late
+        # exploratory commit degraded observable calibration + operating progress).
+        ref_m: float | None = None
+        ref_o: float = 0.0
+        best_commit_id: str | None = None
+        best_progress: float = float("-inf")
+        for rec in store.history("main"):
+            if rec.state_hash not in verified_clean_hashes:
+                continue
+            metrics = known_metrics.get(rec.state_hash)
+            if metrics is None:
+                continue
+            m_val = float(metrics.get("calibration_misfit", 0.0))
+            o_val = float(metrics.get("operating_objective", 0.0))
+            j_val = float(metrics.get("scalar_objective", 0.0))
+            if ref_m is None:
+                ref_m = m_val
+                ref_o = o_val
+            prog = observable_progress_score(
+                m_val,
+                o_val,
+                j_val,
+                ref_misfit=ref_m,
+                ref_operating=ref_o,
+            )
+            if best_commit_id is None or prog >= best_progress:
+                best_commit_id = rec.commit_id
+                best_progress = prog
+        if best_commit_id is not None and best_commit_id != store.head().commit_id:
+            store.revert(best_commit_id, agent_id="scheduler")
 
         final_state = store.head_state()
         oracle_score = env.score_final_oracle(final_state)

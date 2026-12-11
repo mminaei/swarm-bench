@@ -402,7 +402,9 @@ def run_typed_worker_branch(
                 adj = toolbox.run_adjoint(local_state)
                 sim_latency += adj.wall_time_s
                 last_fwd = forward_to_compact_dict(adj.forward)
-                last_adj = adjoint_to_compact_dict(adj, static_bounds=env.static_bounds())
+                last_adj = adjoint_to_compact_dict(
+                    adj, static_bounds=env.static_bounds(), state=local_state
+                )
                 tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
             elif tc.name == "run_coarse":
                 if _has_gradient_in_context(last_adj, last_coarse_grad):
@@ -506,6 +508,7 @@ def commit_branch_proposals_deterministically(
     proposals: Sequence[tuple[BranchProposalResult, BudgetLedger]],
     allow_dirty_merge: bool = False,
     known_metrics: dict[str, dict[str, float]] | None = None,
+    verified_clean_hashes: set[str] | None = None,
 ) -> tuple[dict[str, tuple[bool, dict[str, Any] | None, float, float]], bool]:
     """Submit proposed patches deterministically in branch order through scoped MergeGates.
     Returns per-branch (accepted, feedback, gate_su_spent, rel_gain) plus any_exhausted flag.
@@ -547,6 +550,8 @@ def commit_branch_proposals_deterministically(
         gate_su = max(0.0, b_ledger.snapshot().spent_solver_units - su_before)
 
         clean_hashes.update(gate._clean_state_hashes)
+        if verified_clean_hashes is not None:
+            verified_clean_hashes.update(clean_hashes)
         head_eval_cache.update(gate._head_eval_cache)
 
         if outcome.status == "COMMITTED":

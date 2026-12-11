@@ -299,12 +299,14 @@ def adjoint_to_compact_dict(
     adj: AdjointResult,
     *,
     static_bounds: dict[str, tuple[float, float]] | None = None,
+    state: ModelState | None = None,
 ) -> dict[str, Any]:
     polyak_step, norm_ctrl = compute_role_separated_adjoint_guidance(
         adj.forward.calibration_misfit,
         adj.grad_calibration_misfit,
         adj.grad_operating_objective,
         static_bounds,
+        state=state,
     )
     return {
         "state_hash": adj.forward.state_hash,
