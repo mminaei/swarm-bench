@@ -29,6 +29,9 @@ SENSOR_T_NODES: tuple[int, ...] = (2, 4, 6, 8, 11, 13, 16, 18)
 SENSOR_Q_EDGES: tuple[int, ...] = (0, 2, 6, 8, 12, 14, 18, 20, 24, 26, 28, 30)
 
 
+DEFAULT_W_CAL: float = 42.0
+
+
 @dataclass(frozen=True, slots=True)
 class NetFlowInstance:
     seed: int
@@ -51,7 +54,7 @@ class NetFlowInstance:
     m_oracle: float
     o_init: float
     o_oracle: float
-    w_cal: float = 10.0
+    w_cal: float = DEFAULT_W_CAL
 
 
 @lru_cache(maxsize=64)
@@ -148,10 +151,11 @@ def generate_netflow_instance(seed: int) -> NetFlowInstance:
         legacy_u_override=legacy_override,
     )
 
-    # Compute baseline at g_init + u_init (and ensure o_init <= O(g_true, u_init) is clean)
+    # Compute initial calibration misfit at g_init and true-plant baseline operating objective
+    # at (g_true, u_init) so operating score evaluates controls against the real network.
     sol_init_cal = solve_coupled_network(g_init, u_hist, net, repaired_discrete)
     sol_init_opt = solve_coupled_network(g_init, u_init, net, repaired_discrete)
-    m_init, o_init_ginit, _ = evaluate_calibration_and_operating_metrics(
+    m_init, _, _ = evaluate_calibration_and_operating_metrics(
         sol_init_cal.p,
         sol_init_cal.T,
         sol_init_cal.q,
@@ -166,10 +170,29 @@ def generate_netflow_instance(seed: int) -> NetFlowInstance:
         sensor_T_obs,
         SENSOR_Q_EDGES,
         sensor_q_obs,
+        w_cal=DEFAULT_W_CAL,
     )
-    o_init = o_init_ginit
+    sol_or_cal = solve_coupled_network(g_true, u_hist, net, repaired_discrete)
+    sol_true_uinit = solve_coupled_network(g_true, u_init, net, repaired_discrete)
+    _, o_init, _ = evaluate_calibration_and_operating_metrics(
+        sol_or_cal.p,
+        sol_or_cal.T,
+        sol_or_cal.q,
+        sol_true_uinit.p,
+        sol_true_uinit.T,
+        sol_true_uinit.q,
+        sol_true_uinit.u_effective,
+        net,
+        SENSOR_P_NODES,
+        sensor_p_obs,
+        SENSOR_T_NODES,
+        sensor_T_obs,
+        SENSOR_Q_EDGES,
+        sensor_q_obs,
+        w_cal=DEFAULT_W_CAL,
+    )
 
-    # Compute oracle optimal controls u* at g_true + repaired discrete via L-BFGS-B + exact adjoint
+    # Compute oracle optimal controls u* at g_true + repaired discrete via multi-start L-BFGS-B
     def _neg_obj_and_grad(u_cand: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         adj = compute_exact_adjoint(
             g_true,
@@ -183,26 +206,53 @@ def generate_netflow_instance(seed: int) -> NetFlowInstance:
             sensor_T_obs,
             SENSOR_Q_EDGES,
             sensor_q_obs,
+            w_cal=DEFAULT_W_CAL,
         )
         return -adj.operating_objective, -adj.grad_operating_u
 
     bounds_u = [(0.0, 4.0)] * 4 + [(0.1, 1.0)] * 4
-    opt_res = minimize(
-        _neg_obj_and_grad,
+    start_points = (
         u_init.copy(),
-        method="L-BFGS-B",
-        jac=True,
-        bounds=bounds_u,
-        options={"maxiter": 40, "ftol": 1e-10},
+        np.array([1.0, 1.0, 1.0, 1.0, 0.85, 0.85, 0.85, 0.85], dtype=np.float64),
     )
-    u_oracle = np.asarray(opt_res.x, dtype=np.float64)
-
-    sol_or_cal = solve_coupled_network(g_true, u_hist, net, repaired_discrete)
-    sol_or_opt = solve_coupled_network(g_true, u_oracle, net, repaired_discrete)
-    ok_or, _ = check_dynamic_bounds(sol_or_opt.p, sol_or_opt.T, sol_or_opt.q)
-    if not ok_or:  # pragma: no cover - defensive fallback
-        u_oracle = u_init.copy()
-        sol_or_opt = solve_coupled_network(g_true, u_oracle, net, repaired_discrete)
+    u_oracle = u_init.copy()
+    sol_or_opt = sol_true_uinit
+    best_or_obj = o_init
+    for u_start in start_points:
+        opt_res = minimize(
+            _neg_obj_and_grad,
+            u_start,
+            method="L-BFGS-B",
+            jac=True,
+            bounds=bounds_u,
+            options={"maxiter": 80, "ftol": 1e-12},
+        )
+        u_cand = np.asarray(opt_res.x, dtype=np.float64)
+        sol_cand = solve_coupled_network(g_true, u_cand, net, repaired_discrete)
+        ok_cand, _ = check_dynamic_bounds(sol_cand.p, sol_cand.T, sol_cand.q)
+        if not ok_cand:
+            continue
+        _, cand_obj, _ = evaluate_calibration_and_operating_metrics(
+            sol_or_cal.p,
+            sol_or_cal.T,
+            sol_or_cal.q,
+            sol_cand.p,
+            sol_cand.T,
+            sol_cand.q,
+            sol_cand.u_effective,
+            net,
+            SENSOR_P_NODES,
+            sensor_p_obs,
+            SENSOR_T_NODES,
+            sensor_T_obs,
+            SENSOR_Q_EDGES,
+            sensor_q_obs,
+            w_cal=DEFAULT_W_CAL,
+        )
+        if cand_obj > best_or_obj:
+            best_or_obj = cand_obj
+            u_oracle = u_cand
+            sol_or_opt = sol_cand
 
     m_oracle, o_oracle, _ = evaluate_calibration_and_operating_metrics(
         sol_or_cal.p,
@@ -219,6 +269,7 @@ def generate_netflow_instance(seed: int) -> NetFlowInstance:
         sensor_T_obs,
         SENSOR_Q_EDGES,
         sensor_q_obs,
+        w_cal=DEFAULT_W_CAL,
     )
 
     return NetFlowInstance(

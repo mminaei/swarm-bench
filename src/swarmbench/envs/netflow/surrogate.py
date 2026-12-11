@@ -146,7 +146,7 @@ def solve_coarse_surrogate(
     sensor_q_edges: tuple[int, ...] = (),
     sensor_q_obs: NDArray[np.float64] | None = None,
     *,
-    w_cal: float = 10.0,
+    w_cal: float = 42.0,
 ) -> CoarseSolveOutput:
     """Lumped-conductance, decoupled-viscosity coarse proxy (< 2 ms)."""
     t0 = time.perf_counter()

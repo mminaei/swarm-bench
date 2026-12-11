@@ -505,8 +505,32 @@ class NetFlowEnv(EngineeringEnv):
         cal_frac = min(max((inst.m_init - fwd.calibration_misfit) / cal_denom, 0.0), 1.0)
         cal_score = 35.0 * cal_frac
 
+        # Evaluate submitted operating controls (u, discrete) against the true physical plant
+        # g_true so inflating unknown conductances params.g cannot saturate opt_score.
+        _, u_sub = _vectors_from_state(state)
+        disc_sub = _discrete_from_state(state, inst.repaired_discrete)
+        sol_true_cal = solve_coupled_network(inst.g_true, inst.u_hist, inst.net, disc_sub)
+        sol_true_opt = solve_coupled_network(inst.g_true, u_sub, inst.net, disc_sub)
+        _, true_op_obj, _ = evaluate_calibration_and_operating_metrics(
+            sol_true_cal.p,
+            sol_true_cal.T,
+            sol_true_cal.q,
+            sol_true_opt.p,
+            sol_true_opt.T,
+            sol_true_opt.q,
+            sol_true_opt.u_effective,
+            inst.net,
+            inst.sensor_p_nodes,
+            inst.sensor_p_obs,
+            inst.sensor_T_nodes,
+            inst.sensor_T_obs,
+            inst.sensor_q_edges,
+            inst.sensor_q_obs,
+            w_cal=inst.w_cal,
+        )
+
         opt_denom = max(inst.o_oracle - inst.o_init, 1e-9)
-        opt_frac = min(max((fwd.operating_objective - inst.o_init) / opt_denom, 0.0), 1.0)
+        opt_frac = min(max((true_op_obj - inst.o_init) / opt_denom, 0.0), 1.0)
         opt_score = 35.0 * opt_frac
 
         return EnvScoreBreakdown(
@@ -521,5 +545,5 @@ class NetFlowEnv(EngineeringEnv):
             optimization_score=opt_score,
             composite_score=defect_score + cal_score + opt_score,
             calibration_misfit=fwd.calibration_misfit,
-            operating_objective=fwd.operating_objective,
+            operating_objective=true_op_obj,
         )

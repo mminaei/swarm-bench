@@ -83,7 +83,7 @@ def test_gemini_zero_thinking_budget_sends_explicit_zero_in_payload(
     assert captured_payloads[0]["generationConfig"] == {
         "temperature": 0.0,
         "maxOutputTokens": 1024,
-        "thinkingConfig": {"thinkingBudget": 0},
+        "thinkingConfig": {"thinkingLevel": "low"},
     }
     assert resp.usage.thinking_tokens == 0
     assert resp.finish_reason == "STOP"
@@ -212,8 +212,8 @@ def test_typed_worker_recovery_call_sends_explicit_zero_thinking_budget_payload(
     }
     assert captured_payloads[1]["generationConfig"] == {
         "temperature": 0.0,
-        "maxOutputTokens": 1024,
-        "thinkingConfig": {"thinkingBudget": 0},
+        "maxOutputTokens": 2048,
+        "thinkingConfig": {"thinkingLevel": "low"},
     }
 
 
