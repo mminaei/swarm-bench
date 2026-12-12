@@ -45,8 +45,8 @@
       "report_json": "gate-s3.json",
       "report_md": "gate-s3.md",
       "title": "[MOCK_MECHANICS] Gate S3 \u2014 Coordination Efficiency & Scheduler Targeting",
-      "verdict": "FAIL",
-      "verdict_detail": "FAIL (scheduler_top_half_solver_share)"
+      "verdict": "PASS",
+      "verdict_detail": "PASS"
     },
     "gate-s4": {
       "execution_mode": "MOCK_MECHANICS",
@@ -67,8 +67,8 @@
       "verdict_detail": "FAIL (SAS_WINS)"
     }
   },
-  "generated_utc": "2026-12-10T15:13:58.924472+00:00",
-  "git_commit": "595407afe662ff00a6eff409642b13038acf7ac5",
+  "generated_utc": "2026-12-12T20:19:46.096548+00:00",
+  "git_commit": "95df9d215860ce2d2236a02f592e3bdf1a53f70b",
   "model_ids": [
     "mock-frontier-v1"
   ],

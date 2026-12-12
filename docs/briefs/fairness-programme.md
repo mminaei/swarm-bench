@@ -24,7 +24,8 @@
 | 23 | Shared context compaction under fail-closed reservation + stranded-budget metric | F3 | one smoke run (≤ `$0.25`) |
 | 24 | One shared best-verified-state selection rule | F4 | none ($0 replay only) |
 | 25 | Versioned live harness, replicates, paired statistics, held-out seeds | F5, F6, F7 | none |
-| 26 | Fair live rematch at `MEDIUM` and `HIGH` | — (measurement) | worst case `$51`, expected ≈ `$22–32`; needs explicit approval |
+| 26 | Cross-arm prompt, Tier-2 `run_coarse`, and `MAS-Prose`/`MAS-TypedGate` ablation parity + report refresh | F8–F11 | none |
+| 27 | Fair live rematch across tiers and sensitivity modes | — (measurement) | worst case `$51` primary (`$102` with Tier-2); needs explicit approval |
 
 ## Explicitly out of scope (and why)
 
