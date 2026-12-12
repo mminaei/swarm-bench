@@ -7,7 +7,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from swarmbench import __version__
-from swarmbench.config import DEFAULT_MOCK_MODEL_ID, ArmName, BudgetTier, ExecutionMode
+from swarmbench.config import (
+    DEFAULT_MOCK_MODEL_ID,
+    NETFLOW_HELDOUT_SEEDS,
+    ArmName,
+    BudgetTier,
+    ExecutionMode,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -85,6 +91,52 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser = subparsers.add_parser("report", help="Generate summary reports and charts.")
     report_parser.add_argument("--reports-dir", type=str, default="benchmarks/reports")
     report_parser.add_argument("--out", type=str, default="benchmarks/reports")
+
+    live_parser = subparsers.add_parser(
+        "live-rematch",
+        help="Run versioned multi-replicate rematch with cost guard and $0 replay audit.",
+    )
+    live_parser.add_argument(
+        "--arms",
+        nargs="+",
+        default=[ArmName.SAS.value, ArmName.MAS_GUIDED_T1.value],
+        help="Arms to compare (space- or comma-separated).",
+    )
+    live_parser.add_argument(
+        "--tier",
+        nargs="+",
+        default=[BudgetTier.MEDIUM.value],
+        help="Budget tier(s): LOW, MEDIUM, HIGH (space- or comma-separated).",
+    )
+    live_parser.add_argument("--track", choices=["netflow", "ressim"], default="netflow")
+    live_parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=None,
+        help="Explicit primary seeds (defaults to track benchmark seeds).",
+    )
+    live_parser.add_argument(
+        "--heldout",
+        action="store_true",
+        help="Include NETFLOW_HELDOUT_SEEDS (301..305) alongside primary seeds.",
+    )
+    live_parser.add_argument("--replicates", type=int, default=3)
+    live_parser.add_argument("--mode", choices=["live", "mock"], default="live")
+    live_parser.add_argument("--model", type=str, default=None)
+    live_parser.add_argument("--temperature", type=float, default=0.0)
+    live_parser.add_argument(
+        "--no-exact-adjoint",
+        action="store_true",
+        help="Disable exact adjoints globally (Tier-2 black-box mode).",
+    )
+    live_parser.add_argument(
+        "--max-total-usd",
+        type=float,
+        required=True,
+        help="Hard worst-case / cumulative USD spend ceiling required before starting.",
+    )
+    live_parser.add_argument("--max-llm-calls", type=int, default=400)
+    live_parser.add_argument("--out", type=str, required=True)
 
     return parser
 
@@ -205,6 +257,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"Generated {len(charts)} charts -> {out_dir / 'charts'}")
         print(f"Summary written -> {summary_json} and {summary_md}")
+        return 0
+
+    if args.command == "live-rematch":
+        _ensure_repo_root_on_path()
+        from benchmarks.live.rematch import (
+            CostGuardError,
+            RematchConfig,
+            parse_csv_or_tokens,
+            resolve_default_seeds,
+            run_live_rematch,
+        )
+
+        mode = _MODE_MAP[args.mode]
+        try:
+            model_id = _resolve_model(mode, args.model)
+            arms = tuple(ArmName(tok) for tok in parse_csv_or_tokens(args.arms))
+            tiers = tuple(BudgetTier(tok) for tok in parse_csv_or_tokens(args.tier))
+            spec_seeds = (
+                tuple(int(tok) for tok in parse_csv_or_tokens(args.seeds))
+                if args.seeds is not None
+                else resolve_default_seeds(args.track)
+            )
+            heldout_seeds = (
+                NETFLOW_HELDOUT_SEEDS
+                if (args.heldout and args.track == "netflow")
+                else ()
+            )
+            rematch_cfg = RematchConfig(
+                arms=arms,
+                tiers=tiers,
+                seeds=spec_seeds,
+                heldout_seeds=heldout_seeds,
+                replicates=int(args.replicates),
+                track=args.track,
+                execution_mode=mode,
+                model_id=model_id,
+                temperature=float(args.temperature),
+                max_total_usd=float(args.max_total_usd),
+                out_dir=Path(args.out),
+                exact_adjoint_enabled=(False if args.no_exact_adjoint else None),
+                max_llm_calls=int(args.max_llm_calls),
+            )
+            result = run_live_rematch(rematch_cfg)
+        except (CostGuardError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        print(f"Rematch summary written -> {result.summary_json_path} and {result.summary_md_path}")
         return 0
 
     parser.print_help(sys.stderr)
