@@ -146,7 +146,6 @@ class _WindowRecordingLLMClient(LLMClient):
         super().__init__(trace_path=None)
         self._inner = inner
         self.meta_by_call_id: dict[str, _CallWindowMeta] = {}
-        self._pending_raw_thinking: list[int] = []
 
     @property
     def dispatch_count(self) -> int:

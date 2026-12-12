@@ -440,14 +440,16 @@ def run_typed_worker_branch(
                     )
                     break
                 else:
-                    max_p = min(4, max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25)))
+                    su_cap = max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25))
                     raw_probes = tc.arguments.get("probe_keys")
                     if isinstance(raw_probes, list):
                         p_keys = [str(k) for k in raw_probes if str(k) in allowed_keys]
+                        max_p = su_cap
                     else:
                         default_c = sorted(k for k in allowed_keys if k.startswith("controls."))[:2]
                         default_p = sorted(k for k in allowed_keys if k.startswith("params."))[:2]
                         p_keys = default_c + default_p
+                        max_p = min(4, su_cap)
                     coarse, dgrad = toolbox.run_coarse(
                         local_state,
                         probe_keys=p_keys,

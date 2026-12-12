@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Final
 
@@ -9,6 +10,7 @@ from swarmbench.state.models import ModelState
 
 REFERENCE_MISFIT_CAP: Final[float] = 0.030
 REFERENCE_MISFIT_FLOOR: Final[float] = 1e-6
+SATURATION_SUM_TOL: Final[float] = 1e-6
 
 
 def observable_progress_score(
@@ -31,9 +33,15 @@ def is_verified_feasible(env: EngineeringEnv, state: ModelState, fwd: ForwardRes
     """Return True iff `state` and `fwd` satisfy all observable static and dynamic invariants."""
     if not fwd.all_finite or not fwd.dynamic_bounds_ok:
         return False
-    if fwd.mass_residual >= CONSERVATION_RESIDUAL_TOL:
+    if not math.isfinite(fwd.mass_residual) or fwd.mass_residual >= CONSERVATION_RESIDUAL_TOL:
         return False
-    if fwd.energy_residual is not None and fwd.energy_residual >= CONSERVATION_RESIDUAL_TOL:
+    if fwd.energy_residual is not None and (
+        not math.isfinite(fwd.energy_residual) or fwd.energy_residual >= CONSERVATION_RESIDUAL_TOL
+    ):
+        return False
+    if fwd.active_node_count != fwd.expected_node_count:
+        return False
+    if fwd.saturation_sum_error > SATURATION_SUM_TOL:
         return False
     for qk, (lo, hi) in env.static_bounds().items():
         section, key = qk.split(".", 1)

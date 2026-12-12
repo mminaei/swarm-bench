@@ -143,14 +143,12 @@ def recovery_request(req: LLMRequest, model_id: str | None = None) -> LLMRequest
 
 
 def budget_exhausted_stop_reason(snapshot: BudgetSnapshot) -> StopReason:
-    """Classify a budget stop from the ledger refusal record and remaining balances."""
+    """Classify a budget stop from remaining balances vs. pre-call reservation refusal."""
     if (
         snapshot.remaining_usd <= _BUDGET_EPS
         or snapshot.remaining_solver_units <= _BUDGET_EPS
     ):
         return "budget_spent"
-    if snapshot.last_refusal is not None:
-        return "reservation_refused"
     return "reservation_refused"
 
 
