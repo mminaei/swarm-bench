@@ -4,6 +4,7 @@ import json
 import time
 from typing import Literal
 
+from swarmbench.arms import selection as arm_selection
 from swarmbench.arms.base import (
     ArmConfig,
     ArmRunner,
@@ -13,6 +14,7 @@ from swarmbench.arms.base import (
     summarize_ledger_shares,
 )
 from swarmbench.arms.context import maybe_compact_request
+from swarmbench.arms.selection import is_verified_feasible, observable_progress_score
 from swarmbench.arms.tools import (
     EnvToolBox,
     adjoint_to_compact_dict,
@@ -26,7 +28,7 @@ from swarmbench.arms.turns import (
     is_empty_or_truncated,
     recovery_request,
 )
-from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName
+from swarmbench.config import ArmName
 from swarmbench.envs.base import EngineeringEnv, ForwardResult
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
@@ -68,36 +70,7 @@ _CHECKLIST_CLAUSES = "\n".join(
 
 SAS_SYSTEM_PROMPT = f"{_SAS_CORE_INSTRUCTIONS}\n\n{_CHECKLIST_CLAUSES}"
 
-
-def observable_progress_score(
-    calibration_misfit: float,
-    operating_objective: float,
-    scalar_objective: float,
-    *,
-    ref_misfit: float,
-    ref_operating: float,
-) -> float:
-    """Dimensionless observable calibration + operating progress relative to a reference state."""
-    if ref_misfit > 1e-9:
-        return ((ref_misfit - calibration_misfit) / ref_misfit) + 4.0 * (
-            (operating_objective - ref_operating) / max(abs(ref_operating), 1.0)
-        )
-    return scalar_objective
-
-
-def _is_verified_feasible(env: EngineeringEnv, state: ModelState, fwd: ForwardResult) -> bool:
-    if not fwd.all_finite or not fwd.dynamic_bounds_ok:
-        return False
-    if fwd.mass_residual >= CONSERVATION_RESIDUAL_TOL:
-        return False
-    if fwd.energy_residual is not None and fwd.energy_residual >= CONSERVATION_RESIDUAL_TOL:
-        return False
-    for qk, (lo, hi) in env.static_bounds().items():
-        section, key = qk.split(".", 1)
-        val = state.params.get(key) if section == "params" else state.controls.get(key)
-        if val is None or val < lo or val > hi:
-            return False
-    return True
+_ = observable_progress_score
 
 
 class SASArm(ArmRunner):
@@ -122,32 +95,14 @@ class SASArm(ArmRunner):
         )
 
         current_state: ModelState = env.initial_state()
-        best_verified_state: ModelState | None = None
-        best_verified_progress: float = float("-inf")
-        ref_misfit: float | None = None
-        ref_operating: float = 0.0
+        tracker = arm_selection.BestVerifiedTracker(env)
         last_verified_hash: str | None = None
         corrupted_commits = 0
 
         def _record_verification(state: ModelState, fwd: ForwardResult) -> None:
-            nonlocal best_verified_state, best_verified_progress
-            nonlocal ref_misfit, ref_operating, last_verified_hash
+            nonlocal last_verified_hash
             last_verified_hash = state.state_hash()
-            if not _is_verified_feasible(env, state, fwd):
-                return
-            if ref_misfit is None:
-                ref_misfit = fwd.calibration_misfit
-                ref_operating = fwd.operating_objective
-            progress = observable_progress_score(
-                fwd.calibration_misfit,
-                fwd.operating_objective,
-                fwd.scalar_objective,
-                ref_misfit=ref_misfit,
-                ref_operating=ref_operating,
-            )
-            if best_verified_state is None or progress > best_verified_progress:
-                best_verified_state = state
-                best_verified_progress = progress
+            tracker.observe(state, fwd)
 
         init_payload = toolbox.read_state_payload(current_state)
         init_payload["objective_note"] = (
@@ -221,7 +176,7 @@ class SASArm(ArmRunner):
                 )
 
                 if not resp.tool_calls:
-                    if best_verified_state is not None and (
+                    if tracker.best_state is not None and (
                         last_verified_hash == current_state.state_hash()
                     ):
                         stop_reason = "finish"
@@ -305,10 +260,10 @@ class SASArm(ArmRunner):
                             fwd_check = toolbox.run_forward(current_state)
                             sim_wall_time_s += fwd_check.wall_time_s
                             _record_verification(current_state, fwd_check)
-                            if not _is_verified_feasible(env, current_state, fwd_check) and (
-                                best_verified_state is not None
+                            if not is_verified_feasible(env, current_state, fwd_check) and (
+                                tracker.best_state is not None
                             ):
-                                current_state = best_verified_state
+                                current_state = tracker.best_state
                             tool_out = {
                                 "applied_ops": len(ops),
                                 "latest_forward": forward_to_compact_dict(fwd_check),
@@ -320,8 +275,8 @@ class SASArm(ArmRunner):
                                 **toolbox.read_state_payload(current_state),
                             }
                     elif name == "revert_local":
-                        if best_verified_state is not None:
-                            current_state = best_verified_state
+                        if tracker.best_state is not None:
+                            current_state = tracker.best_state
                         tool_out = {
                             "reverted": True,
                             **toolbox.read_state_payload(current_state),
@@ -365,7 +320,7 @@ class SASArm(ArmRunner):
                 if stop_reason not in ("budget_spent", "reservation_refused"):
                     stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
 
-        final_state = best_verified_state if best_verified_state is not None else current_state
+        final_state = tracker.best_state if tracker.best_state is not None else current_state
         oracle_score = env.score_final_oracle(final_state)
         if not oracle_score.invariants_passed:
             corrupted_commits = 1
