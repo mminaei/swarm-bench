@@ -20,6 +20,7 @@ from swarmbench.ledger.models import (
     EntryKind,
     LedgerAccountingError,
     LedgerEntry,
+    LLMRefusalRecord,
     LLMReservation,
     SolverOpKind,
     SolverReservation,
@@ -58,6 +59,9 @@ class BudgetSnapshot:
     coordination_tokens: int
     overdraft_detected: bool
     real_api_spend_usd: float
+    last_refusal: LLMRefusalRecord | None = None
+    stranded_usd_at_stop: float = 0.0
+    stranded_su_at_stop: float = 0.0
 
 
 class BudgetLedger:
@@ -99,6 +103,8 @@ class BudgetLedger:
         self._coordination_tokens = 0
         self._overdraft_detected = False
         self._branch_solver_units: dict[str, Decimal] = {}
+        self._last_refusal: LLMRefusalRecord | None = None
+        self._ended_on_refusal = False
 
     @property
     def pricing(self) -> PricingTable:
@@ -147,10 +153,21 @@ class BudgetLedger:
                 )
             available_dec = self._max_usd_dec - self._spent_usd - self._reserved_usd
             if cost_dec > available_dec:
+                avail_float = float(max(Decimal("0"), available_dec))
+                self._record_refusal(
+                    LLMRefusalRecord(
+                        requested_usd=float(cost_dec),
+                        available_usd=avail_float,
+                        cap_usd=float(self._max_usd_dec),
+                        agent_id=agent_id,
+                        branch_id=branch_id,
+                        role=role,
+                    )
+                )
                 raise BudgetExhaustedError(
                     resource="usd",
                     requested=float(cost_dec),
-                    available=float(max(Decimal("0"), available_dec)),
+                    available=avail_float,
                     cap=float(self._max_usd_dec),
                     agent_id=agent_id,
                     branch_id=branch_id,
@@ -221,6 +238,11 @@ class BudgetLedger:
             self._total_tokens_output += usage.output_tokens
             self._total_tokens_thinking += usage.thinking_tokens
             self._coordination_tokens += coord_tokens
+            if (
+                self._last_refusal is not None
+                and reservation.agent_id == self._last_refusal.agent_id
+            ):
+                self._ended_on_refusal = False
 
             entry = LedgerEntry(
                 seq=self._seq,
@@ -368,6 +390,15 @@ class BudgetLedger:
             _, units_dec = active
             self._reserved_su -= units_dec
 
+    def _record_refusal(self, refusal: LLMRefusalRecord) -> None:
+        self._last_refusal = refusal
+        self._ended_on_refusal = True
+
+    def finalize_stop(self, *, ended_on_refusal: bool) -> None:
+        """Align terminal refusal state with the run's final stop classification."""
+        with self._lock:
+            self._ended_on_refusal = ended_on_refusal and (self._last_refusal is not None)
+
     def _record_entry(self, entry: LedgerEntry) -> None:
         self._entries.append(entry)
         if self._ledger_path is not None:
@@ -384,6 +415,8 @@ class BudgetLedger:
                 if self._execution_mode == ExecutionMode.LIVE_LLM_MEASURED
                 else 0.0
             )
+            stranded_usd = float(rem_usd) if self._ended_on_refusal else 0.0
+            stranded_su = float(rem_su) if self._ended_on_refusal else 0.0
             return BudgetSnapshot(
                 max_usd=float(self._max_usd_dec),
                 spent_usd=float(self._spent_usd),
@@ -402,6 +435,9 @@ class BudgetLedger:
                 coordination_tokens=self._coordination_tokens,
                 overdraft_detected=self._overdraft_detected,
                 real_api_spend_usd=real_spend,
+                last_refusal=self._last_refusal,
+                stranded_usd_at_stop=stranded_usd,
+                stranded_su_at_stop=stranded_su,
             )
 
     def entries(self) -> tuple[LedgerEntry, ...]:
@@ -462,6 +498,8 @@ class ScopedBudgetLedger(BudgetLedger):
         self._coordination_tokens = 0
         self._overdraft_detected = False
         self._branch_solver_units = {}
+        self._last_refusal = None
+        self._ended_on_refusal = False
 
     def reserve_llm(
         self,
@@ -497,27 +535,42 @@ class ScopedBudgetLedger(BudgetLedger):
                 )
             local_avail = self._max_usd_dec - self._spent_usd - self._reserved_usd
             if cost_dec > local_avail:
+                avail_float = float(max(Decimal("0"), local_avail))
+                refusal = LLMRefusalRecord(
+                    requested_usd=float(cost_dec),
+                    available_usd=avail_float,
+                    cap_usd=float(self._max_usd_dec),
+                    agent_id=agent_id,
+                    branch_id=branch_id,
+                    role=role,
+                )
+                self._record_refusal(refusal)
                 raise BudgetExhaustedError(
                     resource="usd",
                     requested=float(cost_dec),
-                    available=float(max(Decimal("0"), local_avail)),
+                    available=avail_float,
                     cap=float(self._max_usd_dec),
                     agent_id=agent_id,
                     branch_id=branch_id,
                     role=role,
                 )
 
-            reservation = self._root.reserve_llm(
-                model_id=model_id,
-                max_input_tokens_uncached=max_input_tokens_uncached,
-                min_input_tokens_cached=min_input_tokens_cached,
-                max_output_tokens=max_output_tokens,
-                max_thinking_tokens=max_thinking_tokens,
-                agent_id=agent_id,
-                branch_id=branch_id,
-                role=role,
-                is_coordination=is_coordination,
-            )
+            try:
+                reservation = self._root.reserve_llm(
+                    model_id=model_id,
+                    max_input_tokens_uncached=max_input_tokens_uncached,
+                    min_input_tokens_cached=min_input_tokens_cached,
+                    max_output_tokens=max_output_tokens,
+                    max_thinking_tokens=max_thinking_tokens,
+                    agent_id=agent_id,
+                    branch_id=branch_id,
+                    role=role,
+                    is_coordination=is_coordination,
+                )
+            except BudgetExhaustedError:
+                if self._root._last_refusal is not None:
+                    self._record_refusal(self._root._last_refusal)
+                raise
             self._reserved_usd += cost_dec
             self._active_llm[reservation.reservation_id] = (reservation, cost_dec)
             return reservation
@@ -561,6 +614,11 @@ class ScopedBudgetLedger(BudgetLedger):
             self._total_tokens_output += usage.output_tokens
             self._total_tokens_thinking += usage.thinking_tokens
             self._coordination_tokens += entry.coordination_tokens
+            if (
+                self._last_refusal is not None
+                and reservation.agent_id == self._last_refusal.agent_id
+            ):
+                self._ended_on_refusal = False
             self._entries.append(entry)
 
             if local_overdraft:
@@ -667,6 +725,11 @@ class ScopedBudgetLedger(BudgetLedger):
             _, units_dec = active
             self._reserved_su -= units_dec
             self._root.cancel_solver_reservation(reservation)
+
+    def _record_refusal(self, refusal: LLMRefusalRecord) -> None:
+        self._last_refusal = refusal
+        self._ended_on_refusal = True
+        self._root._record_refusal(refusal)
 
     def entries(self) -> tuple[LedgerEntry, ...]:
         with self._lock:

@@ -223,10 +223,13 @@ def run_gate_s1(
         f"{tier.value}:{arm.value}": {
             "status": res.status,
             "stop_reason": res.stop_reason,
+            "compactions": res.compactions,
             "spent_usd": res.budget_snapshot.spent_usd,
             "max_usd": res.budget_snapshot.max_usd,
+            "stranded_usd_at_stop": res.budget_snapshot.stranded_usd_at_stop,
             "spent_solver_units": res.budget_snapshot.spent_solver_units,
             "max_solver_units": res.budget_snapshot.max_solver_units,
+            "stranded_su_at_stop": res.budget_snapshot.stranded_su_at_stop,
             "cached_input_token_share": res.cached_input_token_share,
             "composite_score": res.oracle_score.composite_score,
         }

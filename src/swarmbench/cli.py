@@ -137,10 +137,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "execution_mode": res.execution_mode.value,
             "status": res.status,
             "stop_reason": res.stop_reason,
+            "compactions": res.compactions,
             "composite_score": res.oracle_score.composite_score,
             "invariants_passed": res.oracle_score.invariants_passed,
             "spent_usd": res.budget_snapshot.spent_usd,
+            "stranded_usd_at_stop": res.budget_snapshot.stranded_usd_at_stop,
             "spent_solver_units": res.budget_snapshot.spent_solver_units,
+            "stranded_su_at_stop": res.budget_snapshot.stranded_su_at_stop,
             "final_state_hash": res.final_state_hash,
         }
         print(json.dumps(summary, indent=2, sort_keys=True))

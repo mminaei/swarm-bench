@@ -199,7 +199,15 @@ def _summarize_track_runs(runs: list[ArmRunResult]) -> dict[str, dict[str, Any]]
                 "per_seed_scores": {str(r.seed): r.oracle_score.composite_score for r in sub},
                 "invariant_violation_rate": sum(r.invariant_violations for r in sub) / n,
                 "mean_usd": sum(r.budget_snapshot.spent_usd for r in sub) / n,
+                "mean_stranded_usd_at_stop": (
+                    sum(r.budget_snapshot.stranded_usd_at_stop for r in sub) / n
+                ),
                 "mean_solver_units": sum(r.budget_snapshot.spent_solver_units for r in sub) / n,
+                "mean_stranded_su_at_stop": (
+                    sum(r.budget_snapshot.stranded_su_at_stop for r in sub) / n
+                ),
+                "mean_compactions": sum(r.compactions for r in sub) / n,
+                "total_compactions": sum(r.compactions for r in sub),
                 "mean_cached_input_share": sum(r.cached_input_token_share for r in sub) / n,
                 "mean_coordination_share": sum(r.coordination_token_share for r in sub) / n,
                 "mean_wall_time_s": sum(r.wall_time_s for r in sub) / n,

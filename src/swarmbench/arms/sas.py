@@ -12,6 +12,7 @@ from swarmbench.arms.base import (
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
+from swarmbench.arms.context import maybe_compact_request
 from swarmbench.arms.tools import (
     EnvToolBox,
     adjoint_to_compact_dict,
@@ -164,6 +165,7 @@ class SASArm(ArmRunner):
         bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
         status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
         stop_reason: StopReason = "backstop"
+        compactions = 0
         step_idx = 0
         try:
             while True:
@@ -185,12 +187,20 @@ class SASArm(ArmRunner):
                     thread_id="sas-main",
                     is_coordination=False,
                 )
+                if config.compact_context:
+                    req, did_compact = maybe_compact_request(req, messages)
+                    if did_compact:
+                        compactions += 1
                 resp = bounded_llm.complete(req, ledger)
                 sim_wall_time_s += resp.simulated_latency_s
 
                 if is_empty_or_truncated(resp):
                     rec_req = recovery_request(req, config.model_id)
                     messages.append(rec_req.messages[-1])
+                    if config.compact_context:
+                        rec_req, did_compact = maybe_compact_request(rec_req, messages)
+                        if did_compact:
+                            compactions += 1
                     resp = bounded_llm.complete(rec_req, ledger)
                     sim_wall_time_s += resp.simulated_latency_s
                     if is_empty_or_truncated(resp):
@@ -360,6 +370,7 @@ class SASArm(ArmRunner):
         if not oracle_score.invariants_passed:
             corrupted_commits = 1
 
+        ledger.finalize_stop(ended_on_refusal=(stop_reason == "reservation_refused"))
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
         prov_path = persist_arm_artifacts(
@@ -368,6 +379,7 @@ class SASArm(ArmRunner):
             config,
             status=status,
             stop_reason=stop_reason,
+            compactions=compactions,
         )
         return ArmRunResult(
             arm_name=config.arm_name if config.arm_name == ArmName.SAS else ArmName.SAS,
@@ -393,4 +405,5 @@ class SASArm(ArmRunner):
             env_call_counts=env.call_counts,
             llm_dispatch_count=llm.dispatch_count,
             provenance_path=prov_path,
+            compactions=compactions,
         )
