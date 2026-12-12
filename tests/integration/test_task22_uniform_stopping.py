@@ -35,7 +35,7 @@ from swarmbench.envs.netflow import NetFlowEnv
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import TokenUsage
 from swarmbench.ledger.pricing import PricingTable
-from swarmbench.llm import MockLLMClient
+from swarmbench.llm import MockLLMClient, ReplayMismatchError
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import LLMRequest, LLMResponse, ToolCall
 from swarmbench.scheduler import SensitivityTier, Tier2Method
@@ -504,6 +504,26 @@ def test_live_5seed_t21_zero_dollar_replay_exact_parity(tmp_path: Path) -> None:
             trace_path = t21_dir / f"s{seed}" / arm.value / "traces.jsonl"
             assert trace_path.is_file(), f"Missing trace file: {trace_path}"
             expected = summary["per_seed"][str(seed)][arm.value]
+
+            if arm == ArmName.SAS:
+                # Task 26 aligned SAS_SYSTEM_PROMPT with typed-worker discrete references,
+                # changing Turn-0 request_canonical_hash relative to pre-Task-26 t21 SAS traces.
+                with pytest.raises(ReplayMismatchError):
+                    execute_arm_run(
+                        arm_name=arm,
+                        track=track,
+                        seed=int(seed),
+                        tier=tier,
+                        execution_mode=ExecutionMode.REPLAY,
+                        model_id=model_id,
+                        temperature=temperature,
+                        run_dir=tmp_path / f"s{seed}_{arm.value}",
+                        replay_traces_path=trace_path,
+                        max_steps=None,
+                        compact_context=False,
+                    )
+                replayed += 1
+                continue
 
             res, _ = execute_arm_run(
                 arm_name=arm,

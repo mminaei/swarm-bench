@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from swarmbench.arms import selection as arm_selection
 from swarmbench.arms.base import (
     MERGE_GATE_RESERVE_SU,
     ArmConfig,
@@ -18,6 +19,7 @@ from swarmbench.arms.base import (
     summarize_ledger_shares,
 )
 from swarmbench.arms.context import maybe_compact_request
+from swarmbench.arms.selection import is_verified_feasible
 from swarmbench.arms.tools import (
     TOOL_SCHEMAS_TYPED_ALL,
     TOOL_SCHEMAS_TYPED_NO_ADJOINT,
@@ -163,6 +165,7 @@ def run_typed_worker_branch(
     last_fwd: dict[str, Any] | None = None
     last_adj: dict[str, Any] | None = None
     last_coarse_grad: dict[str, float] | None = None
+    last_coarse_guidance: dict[str, Any] | None = None
     last_coarse_hash: str | None = None
 
     grad_source = (
@@ -242,6 +245,8 @@ def run_typed_worker_branch(
                 if last_coarse_grad is not None and last_coarse_hash is not None:
                     turn_payload["directional_gradients"] = last_coarse_grad
                     turn_payload["state_hash"] = last_coarse_hash
+                    if last_coarse_guidance is not None:
+                        turn_payload.update(last_coarse_guidance)
 
                 user_msg = ChatMessage(
                     role="user",
@@ -435,10 +440,14 @@ def run_typed_worker_branch(
                     )
                     break
                 else:
-                    max_p = min(3, max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25)))
-                    p_keys = sorted(
-                        k for k in allowed_keys if k.startswith(("params.", "controls."))
-                    )
+                    max_p = min(4, max(0, int((rem_su - MERGE_GATE_RESERVE_SU) / 0.25)))
+                    raw_probes = tc.arguments.get("probe_keys")
+                    if isinstance(raw_probes, list):
+                        p_keys = [str(k) for k in raw_probes if str(k) in allowed_keys]
+                    else:
+                        default_c = sorted(k for k in allowed_keys if k.startswith("controls."))[:2]
+                        default_p = sorted(k for k in allowed_keys if k.startswith("params."))[:2]
+                        p_keys = default_c + default_p
                     coarse, dgrad = toolbox.run_coarse(
                         local_state,
                         probe_keys=p_keys,
@@ -446,10 +455,12 @@ def run_typed_worker_branch(
                     )
                     sim_latency += coarse.wall_time_s
                     last_coarse_grad = dgrad
+                    last_coarse_guidance = toolbox.last_coarse_guidance
                     last_coarse_hash = coarse.state_hash
                     tool_out = {
                         "state_hash": coarse.state_hash,
                         "directional_gradients": dgrad,
+                        **last_coarse_guidance,
                     }
             elif tc.name == "run_forward":
                 if _has_gradient_in_context(last_adj, last_coarse_grad):
@@ -671,6 +682,10 @@ class MASTypedGateArm(ArmRunner):
         branches = env.branches()
         thread_histories: dict[str, list[ChatMessage]] = {b.branch_id: [] for b in branches}
         feedback_by_branch: dict[str, dict[str, Any] | None] = {b.branch_id: None for b in branches}
+        known_metrics: dict[str, dict[str, float]] = {}
+        known_forwards: dict[str, ForwardResult] = {}
+        verified_clean_hashes: set[str] = set()
+        tracker = arm_selection.BestVerifiedTracker(env)
         bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
         max_rounds: int | None = (
             max(1, config.max_steps // 4) if config.max_steps is not None else None
@@ -702,14 +717,17 @@ class MASTypedGateArm(ArmRunner):
                 break
 
             n_w = max(1, len(branches))
-            tranche_frac = 1.0 if rem.remaining_solver_units <= 8.0 else 0.45
+            su_tranche_frac = 1.0 if rem.remaining_solver_units <= 8.0 else 0.45
+            # Grant flat 1/n_w of remaining USD so pre-call worst-case output/thinking
+            # reservations on 2-substep worker turns are not artificially refused while
+            # root USD remains unused (unused reservation releases back on settle_llm).
             sub_cap = BudgetCap(
-                max_usd=max(0.0, (rem.remaining_usd * tranche_frac) / n_w),
-                max_solver_units=max(0.0, (rem.remaining_solver_units * tranche_frac) / n_w),
+                max_usd=max(0.0, rem.remaining_usd / n_w),
+                max_solver_units=max(0.0, (rem.remaining_solver_units * su_tranche_frac) / n_w),
             )
             if sub_cap.max_usd < 0.002 or sub_cap.max_solver_units < 1.0:
-                # Give tight remainder on final round if >= 1.0 SU across at least 1 branch
-                if rem.remaining_usd >= 0.002 and rem.remaining_solver_units >= 1.0:
+                if rem.remaining_usd / n_w >= 0.002 and rem.remaining_solver_units / n_w >= 1.0:
+                    su_tranche_frac = 1.0
                     sub_cap = BudgetCap(
                         max_usd=rem.remaining_usd / n_w,
                         max_solver_units=rem.remaining_solver_units / n_w,
@@ -748,16 +766,34 @@ class MASTypedGateArm(ArmRunner):
                 sim_wall_time_s += max(p.simulated_latency_s for p in proposals)
                 compactions += sum(p.compactions for p in proposals)
 
-            if any(p.exhausted for p in proposals):
-                status = "BUDGET_EXHAUSTED"
-
-            ordered_proposals = sorted(proposals, key=lambda p: p.branch_id)
+            ordered_proposals = sorted(
+                proposals,
+                key=lambda p: (proposal_commit_priority_bucket(p.patch, head_state), p.branch_id),
+            )
             paired = [(p, branch_ledgers[p.branch_id]) for p in ordered_proposals]
+
+            def _on_typed_commit(
+                _bid: str,
+                commit_id: str,
+                _prev_st: ModelState,
+                new_st: ModelState,
+                _is_disc: bool,
+            ) -> float | None:
+                fwd_new = known_forwards.get(new_st.state_hash())
+                if fwd_new is not None and is_verified_feasible(env, new_st, fwd_new):
+                    verified_clean_hashes.add(new_st.state_hash())
+                    tracker.observe(new_st, fwd_new, tag=commit_id)
+                return None
+
             commit_outcomes, gate_exhausted = commit_branch_proposals_deterministically(
                 env=env,
                 store=store,
                 audit_path=audit_path,
                 proposals=paired,
+                known_metrics=known_metrics,
+                verified_clean_hashes=verified_clean_hashes,
+                known_forwards=known_forwards,
+                on_commit=_on_typed_commit,
             )
             for bid, (_acc, fb, _su, _gain) in commit_outcomes.items():
                 feedback_by_branch[bid] = fb
@@ -771,15 +807,29 @@ class MASTypedGateArm(ArmRunner):
                 consecutive_no_accept_rounds = 0
             else:
                 consecutive_no_accept_rounds += 1
+                if gate_exhausted or any(p.exhausted for p in proposals):
+                    status = "BUDGET_EXHAUSTED"
             round_idx += 1
 
-            if gate_exhausted or status == "BUDGET_EXHAUSTED":
-                status = "BUDGET_EXHAUSTED"
+            if status == "BUDGET_EXHAUSTED":
                 stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
                 break
             if bounded_llm.backstop_hit:
                 stop_reason = "backstop"
                 break
+
+        final_snap = ledger.snapshot()
+        if (
+            final_snap.remaining_usd <= 0.0
+            or final_snap.remaining_solver_units < MERGE_GATE_RESERVE_SU
+        ):
+            status = "BUDGET_EXHAUSTED"
+            if stop_reason not in ("budget_spent", "reservation_refused"):
+                stop_reason = budget_exhausted_stop_reason(final_snap)
+
+        best_commit_id = tracker.best_tag
+        if best_commit_id is not None and best_commit_id != store.head().commit_id:
+            store.revert(best_commit_id, agent_id="typed_gate")
 
         final_state = store.head_state()
         oracle_score = env.score_final_oracle(final_state)

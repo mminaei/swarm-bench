@@ -39,8 +39,10 @@ from swarmbench.state.models import ModelState
 _SAS_CORE_INSTRUCTIONS = (
     "You are a senior scientific computing and physical systems engineer operating in a continuous "
     "single-agent engineering workspace. Your mission is to diagnose and repair every discrete "
-    "modeling defect (units, check-valve orientation, polarity signs, pore-volume cutoffs, legacy "
-    "locks, control modes), satisfy all physical conservation laws (mass balance residual < 1e-4, "
+    "modeling defect (units / unit_scale='1.0', check-valve orientation / check_valve=1, "
+    "polarity signs / heater_polarity=1, pore-volume cutoffs, legacy locks / "
+    "legacy_alias_lock=False, control modes), satisfy all "
+    "physical conservation laws (mass balance residual < 1e-4, "
     "energy balance residual < 1e-4 when present, all-finite states, positive flow / no unphysical "
     "backflow, static parameter bounds strictly satisfied), minimize historical sensor calibration "
     "misfit, and maximize net operating objective within your fixed USD and solver-unit budget. "
@@ -223,14 +225,16 @@ class SASArm(ArmRunner):
                         }
                     elif name == "run_coarse":
                         raw_probes = args.get("probe_keys")
-                        probe_keys = (
-                            [str(k) for k in raw_probes]
-                            if isinstance(raw_probes, list)
-                            else sorted(
-                                [f"params.{k}" for k in current_state.params]
-                                + [f"controls.{k}" for k in current_state.controls]
-                            )[:4]
-                        )
+                        if isinstance(raw_probes, list):
+                            probe_keys = [str(k) for k in raw_probes]
+                        else:
+                            default_ctrls = sorted(
+                                f"controls.{k}" for k in current_state.controls
+                            )[:2]
+                            default_params = sorted(
+                                f"params.{k}" for k in current_state.params
+                            )[:2]
+                            probe_keys = default_ctrls + default_params
                         coarse, dgrad = toolbox.run_coarse(current_state, probe_keys=probe_keys)
                         sim_wall_time_s += coarse.wall_time_s
                         tool_out = {
@@ -243,6 +247,7 @@ class SASArm(ArmRunner):
                             "directional_gradients": {
                                 k: round(v, 6) for k, v in sorted(dgrad.items())
                             },
+                            **toolbox.last_coarse_guidance,
                             **toolbox.read_state_payload(current_state),
                         }
                     elif name == "apply_edit":

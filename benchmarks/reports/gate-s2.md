@@ -5,7 +5,7 @@
 - **Execution Mode:** `MOCK_MECHANICS`
 - **Model ID:** `mock-frontier-v1`
 - **Verdict:** `PASS`
-- **Generated UTC:** `2026-12-10T15:12:43.186044+00:00`
+- **Generated UTC:** `2026-12-12T20:18:45.212477+00:00`
 
 ## Checks
 
@@ -17,7 +17,7 @@
 
 ## Provenance & Metrics
 
-- **Git Commit:** `595407afe662ff00a6eff409642b13038acf7ac5`
+- **Git Commit:** `95df9d215860ce2d2236a02f592e3bdf1a53f70b`
 - **Pricing SHA-256:** `c979ffc621bfda8c4f90f929d99fa62d661125bb6fb50cbc3017782573e55ade`
 - **Real API Spend (USD):** `0.0`
 

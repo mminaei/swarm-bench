@@ -26,6 +26,8 @@ from swarmbench.arms.turns import (
     BoundedLLMClient,
     LLMCallBackstopError,
     budget_exhausted_stop_reason,
+    is_empty_or_truncated,
+    recovery_request,
 )
 from swarmbench.config import ArmName, BudgetCap
 from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
@@ -50,9 +52,10 @@ _JUDGE_SYS_PROMPT = (
 
 _WORKER_SYS_PROMPT = (
     "You are a subsystem specialist responsible for your assigned parameter/control branch. "
-    "Inspect your slice, fix discrete anomalies in your branch, satisfy conservation (< 1e-4), "
-    "and maximize scalar_objective J = operating_objective - w_cal * calibration_misfit "
-    "(positive gradients indicate ascent direction). Summarize findings concisely."
+    "Inspect your slice, fix discrete anomalies (unit_scale='1.0', check_valve=1, "
+    "heater_polarity=1, legacy_alias_lock=False), satisfy conservation (< 1e-4), "
+    "calibrate params.* via polyak_calibration_step, and optimize controls.* along "
+    "+grad_operating_objective. Summarize findings concisely."
 )
 
 
@@ -148,8 +151,8 @@ class MASProseArm(ArmRunner):
                     system_prompt=sys_p,
                     tool_schemas=tool_schemas,
                     messages=tuple(round_messages),
-                    max_output_tokens=min(512, config.max_output_tokens),
-                    max_thinking_tokens=min(256, config.max_thinking_tokens),
+                    max_output_tokens=config.max_output_tokens,
+                    max_thinking_tokens=config.max_thinking_tokens,
                     agent_id=agent_id,
                     branch_id=branch.branch_id,
                     role="worker",
@@ -164,6 +167,19 @@ class MASProseArm(ArmRunner):
                     coordination_subtokens=min(est_handoff, req.max_output_tokens + brief_tokens),
                 )
                 worker_sim_latency += resp.simulated_latency_s
+                if is_empty_or_truncated(resp):
+                    rec_req = recovery_request(req, config.model_id)
+                    round_messages.append(rec_req.messages[-1])
+                    resp = llm.complete(
+                        rec_req,
+                        worker_ledger,
+                        coordination_subtokens=min(
+                            est_handoff, rec_req.max_output_tokens + brief_tokens
+                        ),
+                    )
+                    worker_sim_latency += resp.simulated_latency_s
+                    if is_empty_or_truncated(resp):
+                        break
                 if resp.content:
                     handoff_parts.append(resp.content)
                 round_messages.append(
@@ -187,21 +203,35 @@ class MASProseArm(ArmRunner):
                         adj = toolbox.run_adjoint(local_state)
                         worker_sim_latency += adj.wall_time_s
                         last_fwd = forward_to_compact_dict(adj.forward)
-                        last_adj = adjoint_to_compact_dict(adj)
+                        last_adj = adjoint_to_compact_dict(
+                            adj,
+                            static_bounds=env.static_bounds(),
+                            state=local_state,
+                        )
                         tool_out = {"latest_adjoint": last_adj, "latest_forward": last_fwd}
                     elif tc.name == "run_coarse":
-                        p_keys = sorted(
-                            [k for k in allowed_keys if k.startswith(("params.", "controls."))]
-                        )[:3]
-                        coarse, dgrad = toolbox.run_coarse(
-                            local_state, probe_keys=p_keys, max_probes=3
-                        )
+                        raw_probes = tc.arguments.get("probe_keys")
+                        if isinstance(raw_probes, list):
+                            p_keys = [str(k) for k in raw_probes if str(k) in allowed_keys]
+                            coarse, dgrad = toolbox.run_coarse(local_state, probe_keys=p_keys)
+                        else:
+                            default_c = sorted(
+                                k for k in allowed_keys if k.startswith("controls.")
+                            )[:2]
+                            default_p = sorted(
+                                k for k in allowed_keys if k.startswith("params.")
+                            )[:2]
+                            p_keys = default_c + default_p
+                            coarse, dgrad = toolbox.run_coarse(
+                                local_state, probe_keys=p_keys, max_probes=4
+                            )
                         worker_sim_latency += coarse.wall_time_s
                         last_coarse_grad = dgrad
                         last_coarse_hash = coarse.state_hash
                         tool_out = {
                             "state_hash": coarse.state_hash,
                             "directional_gradients": dgrad,
+                            **toolbox.last_coarse_guidance,
                         }
                     elif tc.name == "run_forward":
                         fwd = toolbox.run_forward(local_state)
@@ -362,9 +392,6 @@ class MASProseArm(ArmRunner):
                 if proposals:
                     sim_wall_time_s += max(p.simulated_latency_s for p in proposals)
 
-                if any(p.exhausted for p in proposals):
-                    status = "BUDGET_EXHAUSTED"
-
                 round_approved_writes = 0
                 for prop in proposals:
                     if not prop.ops:
@@ -406,6 +433,8 @@ class MASProseArm(ArmRunner):
                     consecutive_no_write_rounds = 0
                 else:
                     consecutive_no_write_rounds += 1
+                    if any(p.exhausted for p in proposals):
+                        status = "BUDGET_EXHAUSTED"
                 round_idx += 1
 
                 if status == "BUDGET_EXHAUSTED":

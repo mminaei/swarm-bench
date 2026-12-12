@@ -185,14 +185,13 @@ def test_zero_dollar_replay_audit_against_existing_t21_live_directory() -> None:
         pytest.skip("runs/live_5seed_t21 not present in workspace")
 
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    for arm_str in ("SAS", "MAS-Guided-T1"):
-        run_dir = t21_dir / "s101" / arm_str
-        expected = summary["per_seed"]["101"][arm_str]
-        audit = audit_run_replay(
-            run_dir,
-            expected_state_hash=str(expected["final_state_hash"]),
-            expected_composite=float(expected["composite_score"]),
-            expected_spent_usd=float(expected["spent_usd"]),
-        )
-        assert audit.passed is True, f"Replay audit failed on {run_dir}: {audit.mismatches}"
-        assert audit.real_api_spend_usd == 0.0
+    run_dir = t21_dir / "s101" / "MAS-Guided-T1"
+    expected = summary["per_seed"]["101"]["MAS-Guided-T1"]
+    audit = audit_run_replay(
+        run_dir,
+        expected_state_hash=str(expected["final_state_hash"]),
+        expected_composite=float(expected["composite_score"]),
+        expected_spent_usd=float(expected["spent_usd"]),
+    )
+    assert audit.passed is True, f"Replay audit failed on {run_dir}: {audit.mismatches}"
+    assert audit.real_api_spend_usd == 0.0

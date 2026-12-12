@@ -349,6 +349,12 @@ class EnvToolBox:
         self._agent_id = agent_id
         self._branch_id = branch_id
         self._role = role
+        self._last_coarse_guidance: dict[str, Any] = {}
+
+    @property
+    def last_coarse_guidance(self) -> dict[str, Any]:
+        """Role-separated coarse guidance computed during the latest `run_coarse` call."""
+        return dict(self._last_coarse_guidance)
 
     def read_state_payload(
         self,
@@ -407,7 +413,7 @@ class EnvToolBox:
         state: ModelState,
         *,
         probe_keys: list[str] | None = None,
-        max_probes: int = 4,
+        max_probes: int | None = None,
     ) -> tuple[CoarseResult, dict[str, float]]:
         base = self._env.evaluate_coarse(
             state,
@@ -417,8 +423,11 @@ class EnvToolBox:
             role=self._role,
         )
         dir_grads: dict[str, float] = {}
+        grad_cal: dict[str, float] = {}
+        grad_opt: dict[str, float] = {}
         bounds = self._env.static_bounds()
-        keys = list(probe_keys or [])[:max_probes]
+        raw_keys = list(probe_keys or [])
+        keys = raw_keys[:max_probes] if max_probes is not None else raw_keys
         for qk in keys:
             if self._ledger.snapshot().remaining_solver_units < 0.25:
                 break
@@ -462,6 +471,28 @@ class EnvToolBox:
             except BudgetExhaustedError:
                 break
             dir_grads[qk] = (probe_res.scalar_objective - base.scalar_objective) / actual_step
+            grad_cal[qk] = (probe_res.calibration_misfit - base.calibration_misfit) / actual_step
+            grad_opt[qk] = (
+                probe_res.operating_objective - base.operating_objective
+            ) / actual_step
+
+        polyak_step, norm_ctrl = compute_role_separated_adjoint_guidance(
+            base.calibration_misfit,
+            grad_cal,
+            grad_opt,
+            bounds,
+            state=state,
+        )
+        self._last_coarse_guidance = {
+            "grad_calibration_misfit": {
+                k: round(float(v), 6) for k, v in sorted(grad_cal.items())
+            },
+            "grad_operating_objective": {
+                k: round(float(v), 6) for k, v in sorted(grad_opt.items())
+            },
+            "polyak_calibration_step": polyak_step,
+            "normalized_control_gradient": norm_ctrl,
+        }
         return base, dir_grads
 
     def apply_edit(
