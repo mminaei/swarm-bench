@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Literal
 
 from swarmbench.arms.base import (
     ArmConfig,
     ArmRunner,
     ArmRunResult,
+    StopReason,
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
@@ -15,6 +17,13 @@ from swarmbench.arms.tools import (
     adjoint_to_compact_dict,
     forward_to_compact_dict,
     tool_schemas_for_env,
+)
+from swarmbench.arms.turns import (
+    BoundedLLMClient,
+    LLMCallBackstopError,
+    budget_exhausted_stop_reason,
+    is_empty_or_truncated,
+    recovery_request,
 )
 from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName
 from swarmbench.envs.base import EngineeringEnv, ForwardResult
@@ -152,9 +161,16 @@ class SASArm(ArmRunner):
             )
         ]
 
-        status: str = "COMPLETED"
+        bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
+        status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
+        stop_reason: StopReason = "backstop"
+        step_idx = 0
         try:
-            for _step in range(config.max_steps):
+            while True:
+                if config.max_steps is not None and step_idx >= config.max_steps:
+                    stop_reason = "backstop"
+                    break
+                step_idx += 1
                 req = LLMRequest(
                     model_id=config.model_id,
                     temperature=config.temperature,
@@ -169,8 +185,17 @@ class SASArm(ArmRunner):
                     thread_id="sas-main",
                     is_coordination=False,
                 )
-                resp = llm.complete(req, ledger)
+                resp = bounded_llm.complete(req, ledger)
                 sim_wall_time_s += resp.simulated_latency_s
+
+                if is_empty_or_truncated(resp):
+                    rec_req = recovery_request(req, config.model_id)
+                    messages.append(rec_req.messages[-1])
+                    resp = bounded_llm.complete(rec_req, ledger)
+                    sim_wall_time_s += resp.simulated_latency_s
+                    if is_empty_or_truncated(resp):
+                        stop_reason = "no_progress"
+                        break
 
                 assistant_text = resp.content or (
                     ""
@@ -189,6 +214,7 @@ class SASArm(ArmRunner):
                     if best_verified_state is not None and (
                         last_verified_hash == current_state.state_hash()
                     ):
+                        stop_reason = "finish"
                         break
                     messages.append(
                         ChatMessage(
@@ -305,10 +331,14 @@ class SASArm(ArmRunner):
                         )
                     )
                 if finished:
+                    stop_reason = "finish"
                     break
 
+        except LLMCallBackstopError:
+            stop_reason = "backstop"
         except BudgetExhaustedError:
             status = "BUDGET_EXHAUSTED"
+            stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
 
         # Ensure final edited state has a verified fine check if solver budget allows,
         # even when the LLM loop stopped due to USD reservation exhaustion.
@@ -322,6 +352,8 @@ class SASArm(ArmRunner):
                 _record_verification(current_state, fwd_final)
             except BudgetExhaustedError:
                 status = "BUDGET_EXHAUSTED"
+                if stop_reason not in ("budget_spent", "reservation_refused"):
+                    stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
 
         final_state = best_verified_state if best_verified_state is not None else current_state
         oracle_score = env.score_final_oracle(final_state)
@@ -330,7 +362,13 @@ class SASArm(ArmRunner):
 
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
-        prov_path = persist_arm_artifacts(env, ledger, config)
+        prov_path = persist_arm_artifacts(
+            env,
+            ledger,
+            config,
+            status=status,
+            stop_reason=stop_reason,
+        )
         return ArmRunResult(
             arm_name=config.arm_name if config.arm_name == ArmName.SAS else ArmName.SAS,
             track=env.name,
@@ -338,7 +376,8 @@ class SASArm(ArmRunner):
             budget_tier=config.budget_tier,
             execution_mode=config.execution_mode,
             model_id=config.model_id,
-            status="BUDGET_EXHAUSTED" if status == "BUDGET_EXHAUSTED" else "COMPLETED",
+            status=status,
+            stop_reason=stop_reason,
             final_state=final_state,
             final_state_hash=final_state.state_hash(),
             oracle_score=oracle_score,

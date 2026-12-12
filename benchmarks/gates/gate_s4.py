@@ -19,6 +19,7 @@ from benchmarks.gates.harness.stats import (
 )
 from benchmarks.gates.runner import build_gate_provenance, execute_arm_run, utc_now_iso
 from swarmbench.arms import ArmRunResult
+from swarmbench.arms.turns import count_stop_reasons
 from swarmbench.config import (
     NETFLOW_BENCHMARK_SEEDS,
     RESSIM_BENCHMARK_SEEDS,
@@ -203,6 +204,7 @@ def _summarize_track_runs(runs: list[ArmRunResult]) -> dict[str, dict[str, Any]]
                 "mean_coordination_share": sum(r.coordination_token_share for r in sub) / n,
                 "mean_wall_time_s": sum(r.wall_time_s for r in sub) / n,
                 "mean_simulated_wall_time_s": sum(r.simulated_wall_time_s for r in sub) / n,
+                "stop_reasons": count_stop_reasons(sub),
             }
         out[tier.value] = tier_map
     return out

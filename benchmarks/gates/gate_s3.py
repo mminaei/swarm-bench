@@ -15,6 +15,7 @@ from benchmarks.gates.harness.reporter import write_gate_report
 from benchmarks.gates.harness.stats import summarize_distribution
 from benchmarks.gates.runner import build_gate_provenance, execute_arm_run, utc_now_iso
 from swarmbench.arms import ArmRunResult
+from swarmbench.arms.turns import count_stop_reasons
 from swarmbench.config import (
     NETFLOW_BENCHMARK_SEEDS,
     ArmName,
@@ -157,6 +158,7 @@ def run_gate_s3(
             "iqr": top_sum.iqr,
             "per_seed": per_seed_top_share,
         },
+        "stop_reasons": {arm.value: count_stop_reasons(runs_by_arm[arm]) for arm in arms},
     }
     report = GateReport(
         gate_id="gate-s3",

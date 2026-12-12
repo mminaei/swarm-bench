@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from swarmbench.config import ArmName, BudgetCap, BudgetTier, ExecutionMode
 from swarmbench.envs.base import EngineeringEnv, EnvScoreBreakdown
@@ -16,6 +16,16 @@ from swarmbench.state.models import ModelState
 # Solver units a branch worker leaves untouched for the billed MergeGate replay.
 MERGE_GATE_RESERVE_SU = 1.25
 
+StopReason = Literal[
+    "budget_spent",
+    "reservation_refused",
+    "finish",
+    "no_progress",
+    "all_branches_terminal",
+    "no_fundable_grant",
+    "backstop",
+]
+
 
 @dataclass(frozen=True, slots=True)
 class ArmConfig:
@@ -25,10 +35,17 @@ class ArmConfig:
     budget_tier: BudgetTier
     budget_cap: BudgetCap
     execution_mode: ExecutionMode
-    max_steps: int = 40
+    max_steps: int | None = None
+    max_llm_calls: int = 400
     max_output_tokens: int = 1024
     max_thinking_tokens: int = 512
     run_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_steps is not None and self.max_steps < 1:
+            raise ValueError(f"max_steps must be None or >= 1, got {self.max_steps}")
+        if self.max_llm_calls < 1:
+            raise ValueError(f"max_llm_calls must be >= 1, got {self.max_llm_calls}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +57,7 @@ class ArmRunResult:
     execution_mode: ExecutionMode
     model_id: str
     status: Literal["COMPLETED", "BUDGET_EXHAUSTED"]
+    stop_reason: StopReason
     final_state: ModelState
     final_state_hash: str
     oracle_score: EnvScoreBreakdown
@@ -83,6 +101,9 @@ def persist_arm_artifacts(
     env: EngineeringEnv,
     ledger: BudgetLedger,
     config: ArmConfig,
+    *,
+    status: str | None = None,
+    stop_reason: StopReason | None = None,
 ) -> str | None:
     """Persist config.json and provenance.json if config.run_dir is configured."""
     if config.run_dir is None:
@@ -95,7 +116,7 @@ def persist_arm_artifacts(
         pricing_sha256=ledger.pricing.sha256,
         execution_mode=config.execution_mode,
     )
-    config_payload = {
+    config_payload: dict[str, Any] = {
         "arm_name": config.arm_name.value,
         "track": env.name,
         "seed": env.seed,
@@ -109,9 +130,14 @@ def persist_arm_artifacts(
         },
         "execution_mode": config.execution_mode.value,
         "max_steps": config.max_steps,
+        "max_llm_calls": config.max_llm_calls,
         "max_output_tokens": config.max_output_tokens,
         "max_thinking_tokens": config.max_thinking_tokens,
     }
+    if status is not None:
+        config_payload["status"] = status
+    if stop_reason is not None:
+        config_payload["stop_reason"] = stop_reason
     _, prov_path = write_run_artifacts(
         config.run_dir,
         config_payload=config_payload,

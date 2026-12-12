@@ -4,12 +4,13 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from swarmbench.arms.base import (
     ArmConfig,
     ArmRunner,
     ArmRunResult,
+    StopReason,
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
@@ -19,6 +20,12 @@ from swarmbench.arms.tools import (
     branch_qualified_keys,
     forward_to_compact_dict,
     tool_schemas_for_env,
+)
+from swarmbench.arms.turns import (
+    NO_PROGRESS_PLATEAU_ROUNDS,
+    BoundedLLMClient,
+    LLMCallBackstopError,
+    budget_exhausted_stop_reason,
 )
 from swarmbench.config import ArmName, BudgetCap
 from swarmbench.envs.base import EngineeringEnv, SubproblemBranchSpec
@@ -228,6 +235,8 @@ class MASProseArm(ArmRunner):
                     )
                 if finished:
                     break
+        except LLMCallBackstopError:
+            pass
         except BudgetExhaustedError:
             exhausted = True
 
@@ -257,11 +266,36 @@ class MASProseArm(ArmRunner):
         sim_wall_time_s = 0.0
         workspace = MutableWorkspace(env.initial_state())
         branches = env.branches()
-        max_rounds = max(1, config.max_steps // 4)
-        status = "COMPLETED"
+        bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
+        max_rounds: int | None = (
+            max(1, config.max_steps // 4) if config.max_steps is not None else None
+        )
+        status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
+        stop_reason: StopReason = "backstop"
+        consecutive_no_write_rounds = 0
+        round_idx = 0
 
         try:
-            for round_idx in range(max_rounds):
+            while True:
+                if max_rounds is not None and round_idx >= max_rounds:
+                    stop_reason = "backstop"
+                    break
+                rem_top = ledger.snapshot()
+                if rem_top.remaining_usd <= 0.0 or rem_top.remaining_solver_units <= 0.0:
+                    status = "BUDGET_EXHAUSTED"
+                    stop_reason = "budget_spent"
+                    break
+                if consecutive_no_write_rounds >= NO_PROGRESS_PLATEAU_ROUNDS:
+                    stop_reason = "no_progress"
+                    break
+                if (
+                    bounded_llm.backstop_hit
+                    or bounded_llm.remaining_calls <= 0
+                    or round_idx >= config.max_llm_calls
+                ):
+                    stop_reason = "backstop"
+                    break
+
                 curr_state = workspace.read()
                 orch_req = LLMRequest(
                     model_id=config.model_id,
@@ -289,7 +323,7 @@ class MASProseArm(ArmRunner):
                     thread_id=f"orch-r{round_idx}",
                     is_coordination=True,
                 )
-                orch_resp = llm.complete(orch_req, ledger)
+                orch_resp = bounded_llm.complete(orch_req, ledger)
                 sim_wall_time_s += orch_resp.simulated_latency_s
                 prose_brief = orch_resp.content
 
@@ -305,6 +339,7 @@ class MASProseArm(ArmRunner):
                 )
                 if sub_cap.max_usd <= 0.002 or sub_cap.max_solver_units < 0.25:
                     status = "BUDGET_EXHAUSTED"
+                    stop_reason = budget_exhausted_stop_reason(rem)
                     break
 
                 with ThreadPoolExecutor(max_workers=n_w) as pool:
@@ -312,7 +347,7 @@ class MASProseArm(ArmRunner):
                         pool.submit(
                             self._run_worker_round,
                             env=env,
-                            llm=llm,
+                            llm=bounded_llm,
                             worker_ledger=ledger.scoped(sub_cap),
                             base_state=curr_state,
                             branch=branch,
@@ -330,6 +365,7 @@ class MASProseArm(ArmRunner):
                 if any(p.exhausted for p in proposals):
                     status = "BUDGET_EXHAUSTED"
 
+                round_approved_writes = 0
                 for prop in proposals:
                     if not prop.ops:
                         continue
@@ -360,16 +396,30 @@ class MASProseArm(ArmRunner):
                         thread_id=f"judge-r{round_idx}-{prop.branch_id}",
                         is_coordination=True,
                     )
-                    judge_resp = llm.complete(judge_req, ledger)
+                    judge_resp = bounded_llm.complete(judge_req, ledger)
                     sim_wall_time_s += judge_resp.simulated_latency_s
                     if _parse_judge_approval(judge_resp.content):
                         workspace.write_ops_unguarded(prop.ops, agent_id=prop.agent_id)
+                        round_approved_writes += 1
+
+                if round_approved_writes > 0:
+                    consecutive_no_write_rounds = 0
+                else:
+                    consecutive_no_write_rounds += 1
+                round_idx += 1
 
                 if status == "BUDGET_EXHAUSTED":
+                    stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
+                    break
+                if bounded_llm.backstop_hit:
+                    stop_reason = "backstop"
                     break
 
+        except LLMCallBackstopError:
+            stop_reason = "backstop"
         except BudgetExhaustedError:
             status = "BUDGET_EXHAUSTED"
+            stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
 
         final_state = workspace.read()
         oracle_score = env.score_final_oracle(final_state)
@@ -382,7 +432,13 @@ class MASProseArm(ArmRunner):
 
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
-        prov_path = persist_arm_artifacts(env, ledger, config)
+        prov_path = persist_arm_artifacts(
+            env,
+            ledger,
+            config,
+            status=status,
+            stop_reason=stop_reason,
+        )
         return ArmRunResult(
             arm_name=ArmName.MAS_PROSE,
             track=env.name,
@@ -390,7 +446,8 @@ class MASProseArm(ArmRunner):
             budget_tier=config.budget_tier,
             execution_mode=config.execution_mode,
             model_id=config.model_id,
-            status="BUDGET_EXHAUSTED" if status == "BUDGET_EXHAUSTED" else "COMPLETED",
+            status=status,
+            stop_reason=stop_reason,
             final_state=final_state,
             final_state_hash=final_state.state_hash(),
             oracle_score=oracle_score,
