@@ -14,6 +14,7 @@ from benchmarks.gates.harness.models import (
 from benchmarks.gates.harness.reporter import write_gate_report
 from benchmarks.gates.runner import build_gate_provenance, execute_arm_run, utc_now_iso
 from swarmbench.arms import ArmRunResult
+from swarmbench.arms.turns import count_stop_reasons
 from swarmbench.config import (
     DEFAULT_PRICING_PATH,
     ArmName,
@@ -221,6 +222,7 @@ def run_gate_s1(
     per_run_summary: dict[str, Any] = {
         f"{tier.value}:{arm.value}": {
             "status": res.status,
+            "stop_reason": res.stop_reason,
             "spent_usd": res.budget_snapshot.spent_usd,
             "max_usd": res.budget_snapshot.max_usd,
             "spent_solver_units": res.budget_snapshot.spent_solver_units,
@@ -244,6 +246,7 @@ def run_gate_s1(
             "max_pricing_error_usd": max_pricing_err,
             "max_usd_ratio": max_usd_ratio,
             "max_solver_ratio": max_su_ratio,
+            "stop_reasons": count_stop_reasons(all_runs),
             "runs": per_run_summary,
         },
         provenance=build_gate_provenance(

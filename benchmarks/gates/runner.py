@@ -95,7 +95,8 @@ def execute_arm_run(
     exact_adjoint_enabled: bool | None = None,
     budget_cap: BudgetCap | None = None,
     replay_traces_path: Path | None = None,
-    max_steps: int = 40,
+    max_steps: int | None = None,
+    max_llm_calls: int = 400,
 ) -> tuple[ArmRunResult, BudgetLedger]:
     """Run one arm on one (track, seed, tier) cleanly with full ledger and trace artifacts."""
     pricing = PricingTable.from_toml(DEFAULT_PRICING_PATH)
@@ -140,6 +141,7 @@ def execute_arm_run(
         budget_cap=eff_cap,
         execution_mode=execution_mode,
         max_steps=max_steps,
+        max_llm_calls=max_llm_calls,
         run_dir=run_dir,
     )
     runner = build_arm_runner(arm_name)

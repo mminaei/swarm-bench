@@ -6,13 +6,14 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from swarmbench.arms.base import (
     MERGE_GATE_RESERVE_SU,
     ArmConfig,
     ArmRunner,
     ArmRunResult,
+    StopReason,
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
@@ -25,6 +26,15 @@ from swarmbench.arms.tools import (
     forward_to_compact_dict,
     updates_dict_to_patch_ops,
 )
+from swarmbench.arms.turns import (
+    GEMINI3_RECOVERY_THINKING_HEADROOM,
+    NO_PROGRESS_PLATEAU_ROUNDS,
+    BoundedLLMClient,
+    LLMCallBackstopError,
+    budget_exhausted_stop_reason,
+    is_empty_or_truncated,
+    recovery_request,
+)
 from swarmbench.config import ArmName, BudgetCap
 from swarmbench.envs.base import EngineeringEnv, ForwardResult, SubproblemBranchSpec
 from swarmbench.gates.merge_gate import MergeGate
@@ -33,13 +43,12 @@ from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import ChatMessage, LLMRequest
-from swarmbench.llm.providers import is_gemini_mandatory_thinking_model
 from swarmbench.llm.tokenizer import tokenize_deterministic
 from swarmbench.scheduler.sensitivity import SensitivityReport
 from swarmbench.state.models import ModelState, PatchOpKind, StatePatch
 from swarmbench.state.store import CommitOutcome, TypedStateStore
 
-GEMINI3_RECOVERY_THINKING_HEADROOM: int = 1024
+_ = GEMINI3_RECOVERY_THINKING_HEADROOM
 
 _TYPED_WORKER_SYS_PROMPT = (
     "You own only your assigned branch keys over an MVCC store. Repair discrete faults "
@@ -55,11 +64,6 @@ _TYPED_GRADIENT_PRESENT_SUFFIX = (
     "calibration_misfit; for controls.*, take a meaningful ascent step (~20%-25% of static_bounds "
     "span * normalized_control_gradient, clamped to static_bounds, halving step size if feedback "
     "reports INVARIANT_PHYSICAL_BOUNDS) to maximize operating_objective."
-)
-
-_TYPED_RECOVERY_NUDGE = (
-    "Your previous response returned no tool call. "
-    "Emit propose_patch or another available tool call now."
 )
 
 # Tools that only re-derive sensitivity the worker already holds (or terminate a
@@ -207,6 +211,7 @@ def run_typed_worker_branch(
     proposed_patch: StatePatch | None = None
     cand_hash: str | None = None
     recovery_substep = False
+    last_req: LLMRequest | None = None
 
     try:
         # Up to 2 substeps per round: acquire local sensitivity if missing (or recover
@@ -218,10 +223,9 @@ def run_typed_worker_branch(
                 "base_commit": base_commit,
                 "feedback": feedback if substep == 0 else None,
             }
-            if recovery_substep:
-                thread_messages.append(
-                    ChatMessage(role="user", content=_TYPED_RECOVERY_NUDGE)
-                )
+            if recovery_substep and last_req is not None:
+                req = recovery_request(last_req, config.model_id)
+                thread_messages.append(req.messages[-1])
             else:
                 state_view = toolbox.read_state_payload(local_state, allowed_keys=allowed_keys)
                 turn_payload: dict[str, Any] = {
@@ -242,39 +246,35 @@ def run_typed_worker_branch(
                 )
                 thread_messages.append(user_msg)
 
-            # Gradient-gated tool access (Task 15): when sensitivity is already in
-            # context, hide the redundant sensitivity tools for this turn and add a
-            # direct propose_patch instruction. Workers without a gradient keep
-            # the full unfiltered schema set.
-            has_gradient = _has_gradient_in_context(last_adj, last_coarse_grad)
-            turn_tool_schemas = (
-                tuple(s for s in tool_schemas if s.name not in _REDUNDANT_SENSITIVITY_TOOLS)
-                if has_gradient
-                else tool_schemas
-            )
-            turn_system_prompt = f"{_TYPED_WORKER_SYS_PROMPT}\nBranch={branch.branch_id}"
-            if has_gradient:
-                turn_system_prompt += _TYPED_GRADIENT_PRESENT_SUFFIX
+                # Gradient-gated tool access (Task 15): when sensitivity is already in
+                # context, hide the redundant sensitivity tools for this turn and add a
+                # direct propose_patch instruction. Workers without a gradient keep
+                # the full unfiltered schema set.
+                has_gradient = _has_gradient_in_context(last_adj, last_coarse_grad)
+                turn_tool_schemas = (
+                    tuple(s for s in tool_schemas if s.name not in _REDUNDANT_SENSITIVITY_TOOLS)
+                    if has_gradient
+                    else tool_schemas
+                )
+                turn_system_prompt = f"{_TYPED_WORKER_SYS_PROMPT}\nBranch={branch.branch_id}"
+                if has_gradient:
+                    turn_system_prompt += _TYPED_GRADIENT_PRESENT_SUFFIX
 
-            recovery_headroom = (
-                GEMINI3_RECOVERY_THINKING_HEADROOM
-                if recovery_substep and is_gemini_mandatory_thinking_model(config.model_id)
-                else 0
-            )
-            req = LLMRequest(
-                model_id=config.model_id,
-                temperature=config.temperature,
-                system_prompt=turn_system_prompt,
-                tool_schemas=turn_tool_schemas,
-                messages=tuple(thread_messages),
-                max_output_tokens=config.max_output_tokens + recovery_headroom,
-                max_thinking_tokens=0 if recovery_substep else config.max_thinking_tokens,
-                agent_id=agent_id,
-                branch_id=branch.branch_id,
-                role="worker",
-                thread_id=f"branch-{branch.branch_id}",
-                is_coordination=False,
-            )
+                req = LLMRequest(
+                    model_id=config.model_id,
+                    temperature=config.temperature,
+                    system_prompt=turn_system_prompt,
+                    tool_schemas=turn_tool_schemas,
+                    messages=tuple(thread_messages),
+                    max_output_tokens=config.max_output_tokens,
+                    max_thinking_tokens=config.max_thinking_tokens,
+                    agent_id=agent_id,
+                    branch_id=branch.branch_id,
+                    role="worker",
+                    thread_id=f"branch-{branch.branch_id}",
+                    is_coordination=False,
+                )
+            last_req = req
             header_json = json.dumps(header_dict, sort_keys=True, separators=(",", ":"))
             header_toks = len(tokenize_deterministic(header_json))
             # Reserve approx upper bound of typed coord tokens; exact clamped post-call isn't needed
@@ -286,10 +286,7 @@ def run_typed_worker_branch(
             )
             sim_latency += resp.simulated_latency_s
 
-            is_empty_or_truncated = (not resp.tool_calls) and (
-                resp.finish_reason == "MAX_TOKENS" or not resp.content.strip()
-            )
-            if substep == 0 and is_empty_or_truncated:
+            if substep == 0 and is_empty_or_truncated(resp):
                 recovery_substep = True
                 continue
 
@@ -483,6 +480,8 @@ def run_typed_worker_branch(
                     content=json.dumps(tool_out, sort_keys=True),
                 )
             )
+    except LLMCallBackstopError:
+        pass
     except BudgetExhaustedError:
         exhausted = True
 
@@ -664,11 +663,35 @@ class MASTypedGateArm(ArmRunner):
         branches = env.branches()
         thread_histories: dict[str, list[ChatMessage]] = {b.branch_id: [] for b in branches}
         feedback_by_branch: dict[str, dict[str, Any] | None] = {b.branch_id: None for b in branches}
-        max_rounds = max(1, config.max_steps // 4)
-        status = "COMPLETED"
+        bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
+        max_rounds: int | None = (
+            max(1, config.max_steps // 4) if config.max_steps is not None else None
+        )
+        status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
+        stop_reason: StopReason = "backstop"
+        consecutive_no_accept_rounds = 0
+        round_idx = 0
 
-        for round_idx in range(max_rounds):
+        while True:
+            if max_rounds is not None and round_idx >= max_rounds:
+                stop_reason = "backstop"
+                break
             rem = ledger.snapshot()
+            if rem.remaining_usd <= 0.0 or rem.remaining_solver_units <= 0.0:
+                status = "BUDGET_EXHAUSTED"
+                stop_reason = "budget_spent"
+                break
+            if consecutive_no_accept_rounds >= NO_PROGRESS_PLATEAU_ROUNDS:
+                stop_reason = "no_progress"
+                break
+            if (
+                bounded_llm.backstop_hit
+                or bounded_llm.remaining_calls <= 0
+                or round_idx >= config.max_llm_calls
+            ):
+                stop_reason = "backstop"
+                break
+
             n_w = max(1, len(branches))
             tranche_frac = 1.0 if rem.remaining_solver_units <= 8.0 else 0.45
             sub_cap = BudgetCap(
@@ -684,6 +707,7 @@ class MASTypedGateArm(ArmRunner):
                     )
                 else:
                     status = "BUDGET_EXHAUSTED"
+                    stop_reason = budget_exhausted_stop_reason(rem)
                     break
 
             head_rec = store.head()
@@ -695,7 +719,7 @@ class MASTypedGateArm(ArmRunner):
                     pool.submit(
                         run_typed_worker_branch,
                         env=env,
-                        llm=llm,
+                        llm=bounded_llm,
                         branch_ledger=branch_ledgers[b.branch_id],
                         branch=b,
                         base_commit=head_rec.commit_id,
@@ -728,8 +752,23 @@ class MASTypedGateArm(ArmRunner):
             for bid, (_acc, fb, _su, _gain) in commit_outcomes.items():
                 feedback_by_branch[bid] = fb
 
+            round_had_commit = any(
+                p.patch is not None
+                and commit_outcomes.get(p.branch_id, (False, None, 0.0, 0.0))[0]
+                for p in ordered_proposals
+            )
+            if round_had_commit:
+                consecutive_no_accept_rounds = 0
+            else:
+                consecutive_no_accept_rounds += 1
+            round_idx += 1
+
             if gate_exhausted or status == "BUDGET_EXHAUSTED":
                 status = "BUDGET_EXHAUSTED"
+                stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
+                break
+            if bounded_llm.backstop_hit:
+                stop_reason = "backstop"
                 break
 
         final_state = store.head_state()
@@ -742,7 +781,13 @@ class MASTypedGateArm(ArmRunner):
 
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
-        prov_path = persist_arm_artifacts(env, ledger, config)
+        prov_path = persist_arm_artifacts(
+            env,
+            ledger,
+            config,
+            status=status,
+            stop_reason=stop_reason,
+        )
         return ArmRunResult(
             arm_name=ArmName.MAS_TYPED_GATE,
             track=env.name,
@@ -750,7 +795,8 @@ class MASTypedGateArm(ArmRunner):
             budget_tier=config.budget_tier,
             execution_mode=config.execution_mode,
             model_id=config.model_id,
-            status="BUDGET_EXHAUSTED" if status == "BUDGET_EXHAUSTED" else "COMPLETED",
+            status=status,
+            stop_reason=stop_reason,
             final_state=final_state,
             final_state_hash=final_state.state_hash(),
             oracle_score=oracle_score,

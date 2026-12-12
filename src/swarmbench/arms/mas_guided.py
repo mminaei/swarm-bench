@@ -3,13 +3,14 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from swarmbench.arms.base import (
     MERGE_GATE_RESERVE_SU,
     ArmConfig,
     ArmRunner,
     ArmRunResult,
+    StopReason,
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
@@ -19,6 +20,12 @@ from swarmbench.arms.mas_typed_gate import (
     run_typed_worker_branch,
 )
 from swarmbench.arms.sas import observable_progress_score
+from swarmbench.arms.turns import (
+    NO_PROGRESS_PLATEAU_ROUNDS,
+    BoundedLLMClient,
+    LLMCallBackstopError,
+    budget_exhausted_stop_reason,
+)
 from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName, BudgetCap
 from swarmbench.envs.base import AdjointDisabledError, EngineeringEnv, ForwardResult
 from swarmbench.ledger.budget import BudgetLedger
@@ -42,9 +49,7 @@ from swarmbench.scheduler.sensitivity import (
 from swarmbench.state.models import ModelState, PatchOpKind
 from swarmbench.state.store import TypedStateStore
 
-# Spec §4.3 plateau window: consecutive rounds with zero accepted patches
-# required (once all branches are covered) to stop a run for no progress.
-NO_PROGRESS_PLATEAU_ROUNDS = 2
+_ = NO_PROGRESS_PLATEAU_ROUNDS
 
 
 def _all_branches_covered(
@@ -133,13 +138,18 @@ class MASGuidedArm(ArmRunner):
         clean_baseline_latched = False
         init_clean_weights: dict[str, float] = {}
 
-        # Budget-driven rounds (Task 15): continue while budget remains and at
+        # Budget-driven rounds (Task 15 / Task 22): continue while budget remains and at
         # least one branch is active, stopping early for no progress only when
         # every branch has been funded at least once (or reached a terminal
         # state unfunded) AND NO_PROGRESS_PLATEAU_ROUNDS consecutive rounds have
-        # produced no accepted patch. Backstop: never exceed config.max_steps.
-        max_rounds_backstop = max(1, config.max_steps)
-        status = "COMPLETED"
+        # produced no accepted patch. Backstop: explicit config.max_steps (when set)
+        # or the uniform config.max_llm_calls safety backstop.
+        bounded_llm = BoundedLLMClient(llm, max_calls=config.max_llm_calls)
+        max_rounds_backstop: int | None = (
+            max(1, config.max_steps) if config.max_steps is not None else None
+        )
+        status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
+        stop_reason: StopReason = "backstop"
         allow_worker_adjoint = False
         round_idx = 0
         clean_plant_rounds = 0
@@ -245,19 +255,32 @@ class MASGuidedArm(ArmRunner):
                 best_m = mv
 
         try:
-            while round_idx < max_rounds_backstop:
+            while True:
+                if max_rounds_backstop is not None and round_idx >= max_rounds_backstop:
+                    stop_reason = "backstop"
+                    break
                 snap_loop = ledger.snapshot()
                 if snap_loop.remaining_usd <= 0.0 or snap_loop.remaining_solver_units <= 0.0:
                     status = "BUDGET_EXHAUSTED"
+                    stop_reason = "budget_spent"
                     break
                 active_branch_ids = scheduler.active_branches()
                 if not active_branch_ids:
+                    stop_reason = "all_branches_terminal"
                     break
                 if (
                     consecutive_no_accept_rounds >= NO_PROGRESS_PLATEAU_ROUNDS
                     and _all_branches_covered(branch_ids, funded_branches, active_branch_ids)
                     and not (pending_first_rejection_retry & set(active_branch_ids))
                 ):
+                    stop_reason = "no_progress"
+                    break
+                if (
+                    bounded_llm.backstop_hit
+                    or bounded_llm.remaining_calls <= 0
+                    or round_idx >= config.max_llm_calls
+                ):
+                    stop_reason = "backstop"
                     break
                 head_rec = store.head()
                 head_state = store.head_state()
@@ -424,6 +447,7 @@ class MASGuidedArm(ArmRunner):
                                     st_b.status = BranchStatus.CONVERGED
 
                 if not scheduler.active_branches():
+                    stop_reason = "all_branches_terminal"
                     break
 
                 if not is_clean_plant and not self._has_custom_scheduler_config:
@@ -465,6 +489,17 @@ class MASGuidedArm(ArmRunner):
                     # Only mark BUDGET_EXHAUSTED if branches are still active yet un-fundable
                     if scheduler.active_branches():
                         status = "BUDGET_EXHAUSTED"
+                        snap_grant = ledger.snapshot()
+                        stop_reason = (
+                            "budget_spent"
+                            if (
+                                snap_grant.remaining_usd <= 1e-9
+                                or snap_grant.remaining_solver_units <= 1e-9
+                            )
+                            else "no_fundable_grant"
+                        )
+                    else:
+                        stop_reason = "all_branches_terminal"
                     break
                 funded_branches.update(g.branch_id for g in alloc.grants)
                 for g in alloc.grants:
@@ -484,7 +519,7 @@ class MASGuidedArm(ArmRunner):
                         pool.submit(
                             run_typed_worker_branch,
                             env=env,
-                            llm=llm,
+                            llm=bounded_llm,
                             branch_ledger=branch_ledgers[g.branch_id],
                             branch=branch_by_id[g.branch_id],
                             base_commit=head_rec.commit_id,
@@ -618,10 +653,17 @@ class MASGuidedArm(ArmRunner):
                 round_idx += 1
                 if gate_exhausted or status == "BUDGET_EXHAUSTED":
                     status = "BUDGET_EXHAUSTED"
+                    stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
+                    break
+                if bounded_llm.backstop_hit:
+                    stop_reason = "backstop"
                     break
 
+        except LLMCallBackstopError:
+            stop_reason = "backstop"
         except BudgetExhaustedError:
             status = "BUDGET_EXHAUSTED"
+            stop_reason = budget_exhausted_stop_reason(ledger.snapshot())
 
         # Reconcile: a run that ends unable to fund the minimum continuation (a merge-gate
         # reserve of solver units, or any USD) is BUDGET_EXHAUSTED, whichever loop exit fired.
@@ -631,6 +673,8 @@ class MASGuidedArm(ArmRunner):
             or final_snap.remaining_solver_units < MERGE_GATE_RESERVE_SU
         ):
             status = "BUDGET_EXHAUSTED"
+            if stop_reason not in ("budget_spent", "reservation_refused", "no_fundable_grant"):
+                stop_reason = budget_exhausted_stop_reason(final_snap)
 
         # Zero-SU MVCC revert to the best clean zero-severity frontier commit if a late
         # exploratory commit degraded observable calibration + operating progress.
@@ -647,7 +691,13 @@ class MASGuidedArm(ArmRunner):
 
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
-        prov_path = persist_arm_artifacts(env, ledger, config)
+        prov_path = persist_arm_artifacts(
+            env,
+            ledger,
+            config,
+            status=status,
+            stop_reason=stop_reason,
+        )
         init_sens = dict(init_sched_sens)
         expected_arm = (
             ArmName.MAS_GUIDED_T1
@@ -661,7 +711,8 @@ class MASGuidedArm(ArmRunner):
             budget_tier=config.budget_tier,
             execution_mode=config.execution_mode,
             model_id=config.model_id,
-            status="BUDGET_EXHAUSTED" if status == "BUDGET_EXHAUSTED" else "COMPLETED",
+            status=status,
+            stop_reason=stop_reason,
             final_state=final_state,
             final_state_hash=final_state.state_hash(),
             oracle_score=oracle_score,

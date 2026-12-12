@@ -52,6 +52,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--model", type=str, default=None)
     run_parser.add_argument("--trace", type=str, default=None)
     run_parser.add_argument("--out", type=str, default="runs/latest")
+    run_parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional explicit per-arm step/round cap (default: None, budget-driven).",
+    )
+    run_parser.add_argument(
+        "--max-llm-calls",
+        type=int,
+        default=400,
+        help="Uniform per-run LLM call safety backstop (default: 400).",
+    )
 
     gate_parser = subparsers.add_parser("gate", help="Run acceptance gates S1-S5.")
     gate_parser.add_argument(
@@ -114,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_id=model_id,
             run_dir=Path(args.out),
             replay_traces_path=Path(args.trace) if args.trace else None,
+            max_steps=args.max_steps,
+            max_llm_calls=args.max_llm_calls,
         )
         summary = {
             "arm": res.arm_name.value,
@@ -122,6 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "tier": res.budget_tier.value,
             "execution_mode": res.execution_mode.value,
             "status": res.status,
+            "stop_reason": res.stop_reason,
             "composite_score": res.oracle_score.composite_score,
             "invariants_passed": res.oracle_score.invariants_passed,
             "spent_usd": res.budget_snapshot.spent_usd,

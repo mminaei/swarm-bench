@@ -2,6 +2,7 @@ from swarmbench.arms.base import (
     ArmConfig,
     ArmRunner,
     ArmRunResult,
+    StopReason,
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "MASProseArm",
     "MASTypedGateArm",
     "SASArm",
+    "StopReason",
     "branch_qualified_keys",
     "persist_arm_artifacts",
     "summarize_ledger_shares",
