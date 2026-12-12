@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Literal
 
+from swarmbench.arms import selection as arm_selection
 from swarmbench.arms.base import (
     MERGE_GATE_RESERVE_SU,
     ArmConfig,
@@ -19,14 +20,14 @@ from swarmbench.arms.mas_typed_gate import (
     proposal_commit_priority_bucket,
     run_typed_worker_branch,
 )
-from swarmbench.arms.sas import observable_progress_score
+from swarmbench.arms.selection import is_verified_feasible
 from swarmbench.arms.turns import (
     NO_PROGRESS_PLATEAU_ROUNDS,
     BoundedLLMClient,
     LLMCallBackstopError,
     budget_exhausted_stop_reason,
 )
-from swarmbench.config import CONSERVATION_RESIDUAL_TOL, ArmName, BudgetCap
+from swarmbench.config import ArmName, BudgetCap
 from swarmbench.envs.base import AdjointDisabledError, EngineeringEnv, ForwardResult
 from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.models import BudgetExhaustedError
@@ -160,30 +161,8 @@ class MASGuidedArm(ArmRunner):
         last_round_had_discrete_commit = False
         pending_first_rejection_retry: set[str] = set()
 
-        # Zero-severity-latched clean frontier tracking (0.0 SU MVCC best-commit selection).
-        ref_m: float | None = None
-        ref_o: float = 0.0
-        ref_is_zero_sev = False
-        best_commit_id: str | None = None
-        best_progress: float = float("-inf")
-        best_m: float | None = None
-
-        def _prog(mv: float, ov: float, jv: float) -> float:
-            return observable_progress_score(
-                mv,
-                ov,
-                jv,
-                ref_misfit=min(max(ref_m or mv, 1e-6), 0.030),
-                ref_operating=ref_o,
-            )
-
-        def _is_fwd_clean(fwd: ForwardResult) -> bool:
-            return (
-                fwd.all_finite
-                and fwd.dynamic_bounds_ok
-                and fwd.mass_residual < CONSERVATION_RESIDUAL_TOL
-                and (fwd.energy_residual is None or fwd.energy_residual < CONSERVATION_RESIDUAL_TOL)
-            )
+        # Shared zero-severity-latched clean frontier tracking (Task 24 BestVerifiedTracker).
+        tracker = arm_selection.BestVerifiedTracker(env)
 
         def _record_fwd(st: ModelState, fwd: ForwardResult) -> dict[str, float]:
             sh = fwd.state_hash
@@ -193,67 +172,18 @@ class MASGuidedArm(ArmRunner):
                 "calibration_misfit": fwd.calibration_misfit,
                 "operating_objective": fwd.operating_objective,
             }
-            if _is_fwd_clean(fwd):
+            if is_verified_feasible(env, st, fwd):
                 verified_clean_hashes.add(sh)
             return env.branch_invariant_severity(st, fwd)
 
         def _update_best_from_commit(cid: str, st: ModelState) -> None:
-            nonlocal ref_m, ref_o, ref_is_zero_sev, best_commit_id, best_progress, best_m
             sh = st.state_hash()
-            if sh not in verified_clean_hashes or sh not in known_metrics:
+            if sh not in verified_clean_hashes:
                 return
-            mm = known_metrics[sh]
-            mv = float(mm["calibration_misfit"])
-            ov = float(mm["operating_objective"])
-            jv = float(mm["scalar_objective"])
             fwd_obj = known_forwards.get(sh)
-            zero_sev = (
-                sum(env.branch_invariant_severity(st, fwd_obj).values()) == 0.0
-                if fwd_obj is not None
-                else False
-            )
-            if ref_m is None or (zero_sev and not ref_is_zero_sev):
-                ref_m = mv
-                ref_o = ov
-                ref_is_zero_sev = zero_sev
-                best_commit_id = None
-                best_progress = float("-inf")
-                for rec in store.history("main"):
-                    if (
-                        rec.state_hash not in verified_clean_hashes
-                        or rec.state_hash not in known_metrics
-                    ):
-                        continue
-                    rm = known_metrics[rec.state_hash]
-                    r_fwd = known_forwards.get(rec.state_hash)
-                    if (
-                        zero_sev
-                        and r_fwd is not None
-                        and sum(
-                            env.branch_invariant_severity(
-                                store.get_state(rec.commit_id), r_fwd
-                            ).values()
-                        )
-                        > 0.0
-                    ):
-                        continue
-                    p_r = _prog(
-                        float(rm["calibration_misfit"]),
-                        float(rm["operating_objective"]),
-                        float(rm["scalar_objective"]),
-                    )
-                    if best_commit_id is None or p_r >= best_progress:
-                        best_commit_id = rec.commit_id
-                        best_progress = p_r
-                        best_m = float(rm["calibration_misfit"])
+            if fwd_obj is None:
                 return
-            if ref_is_zero_sev and not zero_sev:
-                return
-            p_val = _prog(mv, ov, jv)
-            if best_commit_id is None or p_val >= best_progress:
-                best_commit_id = cid
-                best_progress = p_val
-                best_m = mv
+            tracker.observe(st, fwd_obj, tag=cid)
 
         try:
             while True:
@@ -361,7 +291,7 @@ class MASGuidedArm(ArmRunner):
                             agent_id="sensitivity_engine",
                             branch_id="global",
                             known_fine_misfit=fine_m,
-                            ref_misfit=ref_m,
+                            ref_misfit=tracker.ref_misfit,
                         )
                         base_sens_state = head_state
                         current_sens_report = base_sens_report
@@ -400,7 +330,7 @@ class MASGuidedArm(ArmRunner):
                         env.static_bounds(),
                         current_misfit=hm.get("calibration_misfit"),
                         current_operating=hm.get("operating_objective"),
-                        ref_misfit=ref_m,
+                        ref_misfit=tracker.ref_misfit,
                     )
 
                 if fwd_known is not None:
@@ -564,26 +494,34 @@ class MASGuidedArm(ArmRunner):
                 ) -> float | None:
                     if _clean_plant and not is_disc:
                         clean_rounds_by_branch[bid] = clean_rounds_by_branch.get(bid, 0) + 1
-                    prev_best_prog = best_progress
-                    prev_bm = best_m
-                    prev_ref_zero = ref_is_zero_sev
+                    prev_best_prog = tracker.best_progress
+                    prev_bm = tracker.best_misfit
+                    prev_ref_zero = tracker.ref_is_zero_severity
                     _update_best_from_commit(commit_id, new_st)
                     pm = known_metrics.get(prev_st.state_hash())
                     cm = known_metrics.get(new_st.state_hash())
                     if pm is None or cm is None:
                         return None
-                    if is_disc or prev_bm is None or (ref_is_zero_sev and not prev_ref_zero):
+                    if (
+                        is_disc
+                        or prev_bm is None
+                        or (tracker.ref_is_zero_severity and not prev_ref_zero)
+                    ):
                         return 0.05
                     old_j = float(pm.get("scalar_objective", 0.0))
                     new_j = float(cm.get("scalar_objective", old_j))
                     rj = (new_j - old_j) / max(abs(old_j), 1.0)
                     old_m = float(pm.get("calibration_misfit", 0.0))
                     new_m = float(cm.get("calibration_misfit", old_m))
-                    rcal = ((old_m - new_m) / max(ref_m or old_m, 0.02)) if old_m > 1e-9 else 0.0
+                    rcal = (
+                        ((old_m - new_m) / max(tracker.ref_misfit or old_m, 0.02))
+                        if old_m > 1e-9
+                        else 0.0
+                    )
                     old_o = float(pm.get("operating_objective", 0.0))
                     new_o = float(cm.get("operating_objective", old_o))
                     ropt = (new_o - old_o) / max(abs(old_o), 1.0)
-                    if _prog(new_m, new_o, new_j) > prev_best_prog + 1e-9:
+                    if tracker.progress_for(new_m, new_o, new_j) > prev_best_prog + 1e-9:
                         return max(rj, 0.25 * rcal, ropt, 0.01)
                     if (
                         ledger.snapshot().remaining_solver_units > 60.0
@@ -680,6 +618,7 @@ class MASGuidedArm(ArmRunner):
 
         # Zero-SU MVCC revert to the best clean zero-severity frontier commit if a late
         # exploratory commit degraded observable calibration + operating progress.
+        best_commit_id = tracker.best_tag
         if best_commit_id is not None and best_commit_id != store.head().commit_id:
             store.revert(best_commit_id, agent_id="scheduler")
 
