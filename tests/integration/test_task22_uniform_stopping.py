@@ -516,6 +516,7 @@ def test_live_5seed_t21_zero_dollar_replay_exact_parity(tmp_path: Path) -> None:
                 run_dir=tmp_path / f"s{seed}_{arm.value}",
                 replay_traces_path=trace_path,
                 max_steps=None,
+                compact_context=False,
             )
             assert res.budget_snapshot.real_api_spend_usd == 0.0
             assert res.final_state_hash == expected["final_state_hash"]

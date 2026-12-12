@@ -17,6 +17,7 @@ from swarmbench.arms.base import (
     persist_arm_artifacts,
     summarize_ledger_shares,
 )
+from swarmbench.arms.context import maybe_compact_request
 from swarmbench.arms.tools import (
     TOOL_SCHEMAS_TYPED_ALL,
     TOOL_SCHEMAS_TYPED_NO_ADJOINT,
@@ -108,6 +109,7 @@ class BranchProposalResult:
     exploration_su_spent: float
     simulated_latency_s: float
     exhausted: bool
+    compactions: int = 0
 
 
 def _compact_feedback(outcome: CommitOutcome) -> dict[str, Any]:
@@ -212,6 +214,7 @@ def run_typed_worker_branch(
     cand_hash: str | None = None
     recovery_substep = False
     last_req: LLMRequest | None = None
+    compactions = 0
 
     try:
         # Up to 2 substeps per round: acquire local sensitivity if missing (or recover
@@ -274,6 +277,10 @@ def run_typed_worker_branch(
                     thread_id=f"branch-{branch.branch_id}",
                     is_coordination=False,
                 )
+            if config.compact_context:
+                req, did_compact = maybe_compact_request(req, thread_messages)
+                if did_compact:
+                    compactions += 1
             last_req = req
             header_json = json.dumps(header_dict, sort_keys=True, separators=(",", ":"))
             header_toks = len(tokenize_deterministic(header_json))
@@ -497,6 +504,7 @@ def run_typed_worker_branch(
         ),
         simulated_latency_s=sim_latency,
         exhausted=exhausted,
+        compactions=compactions,
     )
 
 
@@ -669,6 +677,7 @@ class MASTypedGateArm(ArmRunner):
         )
         status: Literal["COMPLETED", "BUDGET_EXHAUSTED"] = "COMPLETED"
         stop_reason: StopReason = "backstop"
+        compactions = 0
         consecutive_no_accept_rounds = 0
         round_idx = 0
 
@@ -737,6 +746,7 @@ class MASTypedGateArm(ArmRunner):
 
             if proposals:
                 sim_wall_time_s += max(p.simulated_latency_s for p in proposals)
+                compactions += sum(p.compactions for p in proposals)
 
             if any(p.exhausted for p in proposals):
                 status = "BUDGET_EXHAUSTED"
@@ -779,6 +789,7 @@ class MASTypedGateArm(ArmRunner):
             if not env.score_final_oracle(st).invariants_passed:
                 corrupted_commits += 1
 
+        ledger.finalize_stop(ended_on_refusal=(stop_reason == "reservation_refused"))
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
         prov_path = persist_arm_artifacts(
@@ -787,6 +798,7 @@ class MASTypedGateArm(ArmRunner):
             config,
             status=status,
             stop_reason=stop_reason,
+            compactions=compactions,
         )
         return ArmRunResult(
             arm_name=ArmName.MAS_TYPED_GATE,
@@ -812,4 +824,5 @@ class MASTypedGateArm(ArmRunner):
             env_call_counts=env.call_counts,
             llm_dispatch_count=llm.dispatch_count,
             provenance_path=prov_path,
+            compactions=compactions,
         )

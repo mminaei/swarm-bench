@@ -159,6 +159,14 @@ def run_gate_s3(
             "per_seed": per_seed_top_share,
         },
         "stop_reasons": {arm.value: count_stop_reasons(runs_by_arm[arm]) for arm in arms},
+        "compactions": {
+            arm.value: sum(r.compactions for r in runs_by_arm[arm]) for arm in arms
+        },
+        "mean_stranded_usd_at_stop": {
+            arm.value: sum(r.budget_snapshot.stranded_usd_at_stop for r in runs_by_arm[arm])
+            / len(runs_by_arm[arm])
+            for arm in arms
+        },
     }
     report = GateReport(
         gate_id="gate-s3",

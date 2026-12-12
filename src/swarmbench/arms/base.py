@@ -39,6 +39,7 @@ class ArmConfig:
     max_llm_calls: int = 400
     max_output_tokens: int = 1024
     max_thinking_tokens: int = 512
+    compact_context: bool = True
     run_dir: Path | None = None
 
     def __post_init__(self) -> None:
@@ -73,6 +74,7 @@ class ArmRunResult:
     env_call_counts: dict[str, int] = field(default_factory=dict)
     llm_dispatch_count: int = 0
     provenance_path: str | None = None
+    compactions: int = 0
 
 
 def summarize_ledger_shares(ledger: BudgetLedger) -> tuple[float, float, dict[str, float]]:
@@ -104,6 +106,7 @@ def persist_arm_artifacts(
     *,
     status: str | None = None,
     stop_reason: StopReason | None = None,
+    compactions: int = 0,
 ) -> str | None:
     """Persist config.json and provenance.json if config.run_dir is configured."""
     if config.run_dir is None:
@@ -133,7 +136,12 @@ def persist_arm_artifacts(
         "max_llm_calls": config.max_llm_calls,
         "max_output_tokens": config.max_output_tokens,
         "max_thinking_tokens": config.max_thinking_tokens,
+        "compact_context": config.compact_context,
+        "compactions": compactions,
     }
+    snap = ledger.snapshot()
+    config_payload["stranded_usd_at_stop"] = snap.stranded_usd_at_stop
+    config_payload["stranded_su_at_stop"] = snap.stranded_su_at_stop
     if status is not None:
         config_payload["status"] = status
     if stop_reason is not None:

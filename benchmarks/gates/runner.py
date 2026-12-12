@@ -97,6 +97,7 @@ def execute_arm_run(
     replay_traces_path: Path | None = None,
     max_steps: int | None = None,
     max_llm_calls: int = 400,
+    compact_context: bool = True,
 ) -> tuple[ArmRunResult, BudgetLedger]:
     """Run one arm on one (track, seed, tier) cleanly with full ledger and trace artifacts."""
     pricing = PricingTable.from_toml(DEFAULT_PRICING_PATH)
@@ -142,6 +143,7 @@ def execute_arm_run(
         execution_mode=execution_mode,
         max_steps=max_steps,
         max_llm_calls=max_llm_calls,
+        compact_context=compact_context,
         run_dir=run_dir,
     )
     runner = build_arm_runner(arm_name)

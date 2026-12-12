@@ -430,6 +430,7 @@ class MASProseArm(ArmRunner):
             if not snap_eval.invariants_passed:
                 corrupted_commits += 1
 
+        ledger.finalize_stop(ended_on_refusal=(stop_reason == "reservation_refused"))
         wall_time_s = time.perf_counter() - t0
         coord_share, cached_share, branch_su = summarize_ledger_shares(ledger)
         prov_path = persist_arm_artifacts(
@@ -438,6 +439,7 @@ class MASProseArm(ArmRunner):
             config,
             status=status,
             stop_reason=stop_reason,
+            compactions=0,
         )
         return ArmRunResult(
             arm_name=ArmName.MAS_PROSE,
@@ -463,4 +465,5 @@ class MASProseArm(ArmRunner):
             env_call_counts=env.call_counts,
             llm_dispatch_count=llm.dispatch_count,
             provenance_path=prov_path,
+            compactions=0,
         )

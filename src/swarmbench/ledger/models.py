@@ -103,6 +103,16 @@ class LLMReservation:
 
 
 @dataclass(frozen=True, slots=True)
+class LLMRefusalRecord:
+    requested_usd: float
+    available_usd: float
+    cap_usd: float
+    agent_id: str
+    branch_id: str
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
 class SolverReservation:
     reservation_id: str
     op_kind: SolverOpKind
