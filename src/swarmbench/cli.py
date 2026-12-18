@@ -10,6 +10,7 @@ from swarmbench import __version__
 from swarmbench.config import (
     DEFAULT_MOCK_MODEL_ID,
     NETFLOW_HELDOUT_SEEDS,
+    RESSIM_HELDOUT_SEEDS,
     ArmName,
     BudgetTier,
     ExecutionMode,
@@ -118,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     live_parser.add_argument(
         "--heldout",
         action="store_true",
-        help="Include NETFLOW_HELDOUT_SEEDS (301..305) alongside primary seeds.",
+        help="Include held-out robustness seeds (301..305) alongside primary seeds.",
     )
     live_parser.add_argument("--replicates", type=int, default=3)
     live_parser.add_argument("--mode", choices=["live", "mock"], default="live")
@@ -280,8 +281,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else resolve_default_seeds(args.track)
             )
             heldout_seeds = (
-                NETFLOW_HELDOUT_SEEDS
-                if (args.heldout and args.track == "netflow")
+                (
+                    NETFLOW_HELDOUT_SEEDS
+                    if args.track == "netflow"
+                    else RESSIM_HELDOUT_SEEDS
+                )
+                if args.heldout
                 else ()
             )
             rematch_cfg = RematchConfig(

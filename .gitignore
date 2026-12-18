@@ -11,3 +11,4 @@ build/
 *:Zone.Identifier
 runs/
 .env
+.vscode/

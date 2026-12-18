@@ -273,7 +273,10 @@ class MergeGate:
 
         if not set(cand.dynamic_bound_violations).issubset(set(head.dynamic_bound_violations)):
             return False
-        if cand.mass_residual > head.mass_residual + 1e-12:
+        if (
+            head.mass_residual >= self._conservation_tol
+            and cand.mass_residual > head.mass_residual + 1e-12
+        ):
             return False
         if head.mass_residual < self._conservation_tol <= cand.mass_residual:
             return False
@@ -282,7 +285,10 @@ class MergeGate:
                 if cand.energy_residual >= self._conservation_tol:
                     return False
             else:
-                if cand.energy_residual > head.energy_residual + 1e-12:
+                if (
+                    head.energy_residual >= self._conservation_tol
+                    and cand.energy_residual > head.energy_residual + 1e-12
+                ):
                     return False
                 if head.energy_residual < self._conservation_tol <= cand.energy_residual:
                     return False
