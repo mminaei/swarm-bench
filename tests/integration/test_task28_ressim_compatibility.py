@@ -9,8 +9,9 @@ from typing import Any
 
 import numpy as np
 import pytest
-from benchmarks.live.rematch import RematchConfig, run_live_rematch
+from benchmarks.live.rematch import RematchConfig, audit_run_replay, run_live_rematch
 
+from swarmbench.arms.tools import EnvToolBox, branch_qualified_keys
 from swarmbench.cli import main
 from swarmbench.config import (
     CONSERVATION_RESIDUAL_TOL,
@@ -23,6 +24,7 @@ from swarmbench.config import (
     BudgetTier,
     ExecutionMode,
 )
+from swarmbench.envs.netflow import NetFlowEnv
 from swarmbench.envs.ressim import RESSIM_NOT_INSTALLED, ResSimEnv, is_ressim_available
 from swarmbench.gates import MergeGate, ReplayEvalOutput
 from swarmbench.ledger import BudgetLedger, PricingTable
@@ -277,3 +279,53 @@ def test_live_rematch_cli_ressim_heldout_partition_and_four_arms_offline(
     assert t2_data["integrity"]["total_overdrafts"] == 0
     assert t2_data["integrity"]["all_replays_verified"] is True
     assert t2_data["cost_guard"]["completed_runs"] == 4
+
+
+@pytest.mark.ressim
+@pytest.mark.skipif(not is_ressim_available(), reason=RESSIM_NOT_INSTALLED)
+def test_ressim_exposes_sorted_discrete_domain_while_netflow_payload_stays_unchanged() -> None:
+    env_rs = ResSimEnv(seed=101)
+    tb_rs = EnvToolBox(env_rs, _make_ledger(), agent_id="sas-agent", branch_id="main", role="sas")
+    full_payload = tb_rs.read_state_payload(env_rs.initial_state())
+    assert "discrete_domain" in full_payload
+    assert full_payload["discrete_domain"] == {
+        "discrete.bhp_unit_mode": ["FIELD_PSI_MISMATCH", "SI_MPA"],
+        "discrete.minpv_enabled": [False, True],
+        "discrete.producer_control_mode_P0": ["BACKFLOW_HIGH_BHP", "BHP"],
+        "discrete.producer_control_mode_P1": ["BACKFLOW_HIGH_BHP", "BHP"],
+        "discrete.producer_control_mode_P2": ["BACKFLOW_HIGH_BHP", "BHP"],
+        "discrete.producer_control_mode_P3": ["BACKFLOW_HIGH_BHP", "BHP"],
+    }
+
+    q0, q1 = env_rs.branches()[0], env_rs.branches()[1]
+    q0_payload = tb_rs.read_state_payload(
+        env_rs.initial_state(), allowed_keys=branch_qualified_keys(q0)
+    )
+    assert q0_payload["discrete_domain"] == {
+        "discrete.bhp_unit_mode": ["FIELD_PSI_MISMATCH", "SI_MPA"],
+        "discrete.minpv_enabled": [False, True],
+        "discrete.producer_control_mode_P0": ["BACKFLOW_HIGH_BHP", "BHP"],
+    }
+    q1_payload = tb_rs.read_state_payload(
+        env_rs.initial_state(), allowed_keys=branch_qualified_keys(q1)
+    )
+    assert q1_payload["discrete_domain"] == {
+        "discrete.producer_control_mode_P1": ["BACKFLOW_HIGH_BHP", "BHP"],
+    }
+
+    # NetFlowEnv payload must stay byte-identical (no discrete_domain key)
+    env_nf = NetFlowEnv(seed=101)
+    tb_nf = EnvToolBox(env_nf, _make_ledger(), agent_id="sas-agent", branch_id="main", role="sas")
+    nf_payload = tb_nf.read_state_payload(env_nf.initial_state())
+    assert "discrete_domain" not in nf_payload
+
+    # Task 27 live replay parity must remain exact if present in workspace
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "runs/live_fair_t27/stage1_tier1_medium/MEDIUM/s101/r1/SAS",
+        "runs/live_fair_t27/stage1_tier1_medium/MEDIUM/s101/r1/MAS-Guided-T1",
+    ):
+        run_dir = repo_root / rel
+        if (run_dir / "config.json").is_file():
+            audit = audit_run_replay(run_dir, compact_context=True)
+            assert audit.passed is True, f"Task 27 replay diverged on {rel}: {audit.mismatches}"

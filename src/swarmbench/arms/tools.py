@@ -363,11 +363,13 @@ class EnvToolBox:
         allowed_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         bounds = self._env.static_bounds()
+        disc_dom = self._env.discrete_domain()
         if allowed_keys is None:
             params = {k: round(float(v), 6) for k, v in state.params.items()}
             controls = {k: round(float(v), 6) for k, v in state.controls.items()}
             discrete = dict(state.discrete)
             b_slice = {k: [lo, hi] for k, (lo, hi) in bounds.items()}
+            d_slice = {k: list(vals) for k, vals in disc_dom.items()}
         else:
             params = {
                 k: round(float(v), 6)
@@ -383,12 +385,18 @@ class EnvToolBox:
             b_slice = {
                 k: [lo, hi] for k, (lo, hi) in bounds.items() if k in allowed_keys
             }
-        return {
+            d_slice = {
+                k: list(vals) for k, vals in disc_dom.items() if k in allowed_keys
+            }
+        payload: dict[str, Any] = {
             "state": {"params": params, "controls": controls, "discrete": discrete},
             "state_hash": state.state_hash(),
             "static_bounds": b_slice,
             "allowed_keys": sorted(allowed_keys) if allowed_keys is not None else None,
         }
+        if d_slice:
+            payload["discrete_domain"] = d_slice
+        return payload
 
     def run_forward(self, state: ModelState) -> ForwardResult:
         return self._env.evaluate_forward(

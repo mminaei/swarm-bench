@@ -130,6 +130,10 @@ class EngineeringEnv(ABC):
     @abstractmethod
     def static_bounds(self) -> dict[str, tuple[float, float]]: ...
 
+    def discrete_domain(self) -> dict[str, tuple[int | str | bool, ...]]:
+        """Optional sorted domain of legal enum values per qualified 'discrete.<key>'."""
+        return {}
+
     @abstractmethod
     def branch_invariant_severity(self, state: ModelState, fwd: ForwardResult) -> dict[str, float]:
         """Estimate non-negative unresolved defect / residual severity per branch_id."""
