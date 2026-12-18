@@ -17,6 +17,7 @@ CONSERVATION_RESIDUAL_TOL: Final[float] = 1e-4
 NETFLOW_BENCHMARK_SEEDS: Final[tuple[int, ...]] = (101, 102, 103, 104, 105)
 NETFLOW_HELDOUT_SEEDS: Final[tuple[int, ...]] = (301, 302, 303, 304, 305)
 RESSIM_BENCHMARK_SEEDS: Final[tuple[int, ...]] = (201, 202, 203, 204, 205)
+RESSIM_HELDOUT_SEEDS: Final[tuple[int, ...]] = NETFLOW_HELDOUT_SEEDS
 
 DEFAULT_PRICING_PATH: Final[Path] = Path(__file__).resolve().parents[2] / "pricing.toml"
 DEFAULT_MOCK_MODEL_ID: Final[str] = "mock-frontier-v1"

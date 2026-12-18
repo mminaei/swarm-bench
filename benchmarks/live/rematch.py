@@ -34,6 +34,7 @@ from swarmbench.ledger.budget import BudgetLedger
 from swarmbench.ledger.pricing import PricingTable
 from swarmbench.llm.client import LLMClient
 from swarmbench.llm.models import LLMRequest, LLMResponse
+from swarmbench.llm.providers import ProviderCallError
 
 
 class CostGuardError(ValueError):
@@ -123,6 +124,7 @@ class RematchConfig:
     exact_adjoint_enabled: bool | None = None
     max_llm_calls: int = 400
     strict_worst_case_guard: bool = True
+    max_transient_run_retries: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,6 +623,7 @@ def run_live_rematch(config: RematchConfig) -> RematchResult:
     run_records: list[dict[str, Any]] = []
     max_tokens_events_all: list[dict[str, Any]] = []
     cumulative_billed_usd = 0.0
+    orphaned_retry_usd = 0.0
     real_api_spend_usd = 0.0
     stopped_early = False
 
@@ -629,9 +632,10 @@ def run_live_rematch(config: RematchConfig) -> RematchResult:
         for seed in ordered_all_seeds:
             for rep in range(1, config.replicates + 1):
                 for arm in config.arms:
+                    total_committed_usd = cumulative_billed_usd + orphaned_retry_usd
                     if (
-                        cumulative_billed_usd >= config.max_total_usd - 1e-12
-                        or cumulative_billed_usd + tier_cap.max_usd
+                        total_committed_usd >= config.max_total_usd - 1e-12
+                        or total_committed_usd + tier_cap.max_usd
                         > config.max_total_usd + 1e-12
                     ):
                         stopped_early = True
@@ -644,19 +648,47 @@ def run_live_rematch(config: RematchConfig) -> RematchResult:
                         / f"r{rep}"
                         / arm.value
                     )
-                    res, window_meta = _execute_fresh_observed_run(
-                        arm_name=arm,
-                        track=config.track,
-                        seed=seed,
-                        replicate=rep,
-                        tier=tier,
-                        execution_mode=config.execution_mode,
-                        model_id=config.model_id,
-                        temperature=config.temperature,
-                        exact_adjoint_enabled=config.exact_adjoint_enabled,
-                        max_llm_calls=config.max_llm_calls,
-                        run_dir=run_dir,
-                    )
+                    res: ArmRunResult | None = None
+                    window_meta: dict[str, _CallWindowMeta] = {}
+                    for attempt in range(config.max_transient_run_retries + 1):
+                        try:
+                            res, window_meta = _execute_fresh_observed_run(
+                                arm_name=arm,
+                                track=config.track,
+                                seed=seed,
+                                replicate=rep,
+                                tier=tier,
+                                execution_mode=config.execution_mode,
+                                model_id=config.model_id,
+                                temperature=config.temperature,
+                                exact_adjoint_enabled=config.exact_adjoint_enabled,
+                                max_llm_calls=config.max_llm_calls,
+                                run_dir=run_dir,
+                            )
+                            break
+                        except ProviderCallError as exc:
+                            is_transport = "HTTP transport failed" in str(exc)
+                            if not is_transport or attempt >= config.max_transient_run_retries:
+                                raise
+                            partial_usd = _sum_ledger_usd(run_dir / "ledger.jsonl")
+                            orphaned_retry_usd += partial_usd
+                            if config.execution_mode == ExecutionMode.LIVE_LLM_MEASURED:
+                                real_api_spend_usd += partial_usd
+                            print(
+                                f"[retry {attempt + 1}/{config.max_transient_run_retries}] "
+                                f"{tier.value} s{seed} r{rep} {arm.value}: "
+                                f"transient transport error (orphaned=${partial_usd:.6f})",
+                                flush=True,
+                            )
+                            if (
+                                cumulative_billed_usd + orphaned_retry_usd + tier_cap.max_usd
+                                > config.max_total_usd + 1e-12
+                            ):
+                                stopped_early = True
+                                res = None
+                                break
+                    if stopped_early or res is None:
+                        break
                     snap = res.budget_snapshot
                     cumulative_billed_usd += snap.spent_usd
                     real_api_spend_usd += snap.real_api_spend_usd
@@ -722,6 +754,13 @@ def run_live_rematch(config: RematchConfig) -> RematchResult:
                             "max_tokens_audit": mt_audit.to_dict(),
                         }
                     )
+                    print(
+                        f"[{len(run_records)}/{planned_runs}] {tier.value} s{seed} r{rep} "
+                        f"{arm.value}: score={obs.composite_score:.2f} "
+                        f"usd=${obs.spent_usd:.4f} su={obs.spent_solver_units:.2f} "
+                        f"stop={obs.stop_reason} replay={'OK' if obs.replay_verified else 'FAIL'}",
+                        flush=True,
+                    )
                 if stopped_early:
                     break
             if stopped_early:
@@ -783,6 +822,8 @@ def run_live_rematch(config: RematchConfig) -> RematchResult:
             "worst_case_usd": worst_case_usd,
             "max_total_usd": config.max_total_usd,
             "cumulative_billed_usd": cumulative_billed_usd,
+            "orphaned_retry_usd": orphaned_retry_usd,
+            "total_api_spend_including_orphaned_usd": cumulative_billed_usd + orphaned_retry_usd,
             "strict_worst_case_guard": config.strict_worst_case_guard,
             "stopped_early": stopped_early,
         },

@@ -145,6 +145,15 @@ class ResSimEnv(EngineeringEnv):
         bounds["controls.inj_rate_I1"] = (50.0, 400.0)
         return bounds
 
+    def discrete_domain(self) -> dict[str, tuple[int | str | bool, ...]]:
+        domain: dict[str, tuple[int | str | bool, ...]] = {
+            "discrete.bhp_unit_mode": ("FIELD_PSI_MISMATCH", "SI_MPA"),
+            "discrete.minpv_enabled": (False, True),
+        }
+        for k in range(4):
+            domain[f"discrete.producer_control_mode_P{k}"] = ("BACKFLOW_HIGH_BHP", "BHP")
+        return domain
+
     def branch_invariant_severity(self, state: ModelState, fwd: ForwardResult) -> dict[str, float]:
         _ = fwd
         sev: dict[str, float] = {f"quad-{q}": 0.0 for q in range(4)}
